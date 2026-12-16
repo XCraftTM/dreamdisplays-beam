@@ -1,0 +1,16 @@
+plugins {
+    id 'java-library'
+}
+
+// Shared protocol, MPEG-TS framing, stream link, and relay engine used by both Fabric and Paper.
+version = rootProject.mod_version
+group = rootProject.maven_group
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(25) }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+}

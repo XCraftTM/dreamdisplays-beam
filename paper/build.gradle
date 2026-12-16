@@ -24,6 +24,7 @@ sourceSets {
 }
 
 dependencies {
+    implementation project(':common')
     compileOnly 'io.papermc.paper:paper-api:1.20.1-R0.1-SNAPSHOT'
     // the server's own Netty (to see how far a player's connection is behind)
     compileOnly 'io.netty:netty-transport:4.1.97.Final'
@@ -39,7 +40,13 @@ processResources {
     filesMatching('paper-plugin.yml') { expand version: project.version }
 }
 
-jar { archiveFileName = "dreamdisplays-beam-paper-${project.version}.jar" }
+evaluationDependsOn(':common')
+
+jar {
+    dependsOn project(':common').tasks.named('classes')
+    from(project(':common').sourceSets.main.output)
+    archiveFileName = "dreamdisplays-beam-paper-${project.version}.jar"
+}
 
 tasks.register('testPluginJar', Jar) {
     from sourceSets.testplugin.output

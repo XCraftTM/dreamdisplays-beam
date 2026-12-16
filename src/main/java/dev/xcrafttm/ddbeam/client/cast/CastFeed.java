@@ -1,8 +1,9 @@
 package dev.xcrafttm.ddbeam.client.cast;
 
 import com.dreamdisplays.platform.client.render.types.DisplayRenderTypes;
-import dev.xcrafttm.ddbeam.client.compat.Lumen;
 import dev.xcrafttm.ddbeam.DdBeam;
+import dev.xcrafttm.ddbeam.client.compat.Lumen;
+import dev.xcrafttm.ddbeam.net.BeamPayloads;
 //#if MC >= 1.21.11
 import net.minecraft.client.renderer.rendertype.RenderType;
 //#else
@@ -15,6 +16,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -38,14 +40,18 @@ public final class CastFeed {
     private final AtomicReference<JpegDecoder.Decoded> ready = new AtomicReference<>();
     private volatile boolean closed;
     private volatile long lastFrameNs = System.nanoTime();
-    private volatile long received, decoded, failed;
+    private final AtomicLong received = new AtomicLong();
+    private final AtomicLong decoded = new AtomicLong();
+    private final AtomicLong failed = new AtomicLong();
     private long shown;
 
     /** Parts of the other player's JPEG frame that is arriving (client thread). */
     final FrameParts parts = new FrameParts();
 
-    /** The other player's H.264 stream, decoded by FFmpeg (client thread). */
+    /** The other player's H.264/HEVC stream, decoded by FFmpeg (client thread). */
     StreamDecoder decoder;
+    /** Client thread: last time a StreamDecoder was spawned, to throttle crash-respawn loops. */
+    long lastDecoderSpawnNs;
 
     // render thread only
     private Textures.Tex texture;
@@ -60,9 +66,9 @@ public final class CastFeed {
 
     /** A new frame. Any thread. */
     public void submit(byte[] jpeg) {
-        if (closed) return;
+        if (closed || jpeg == null || jpeg.length == 0) return;
         lastFrameNs = System.nanoTime();
-        received++;
+        received.incrementAndGet();
         pending.set(jpeg);
         schedule();
     }
@@ -74,8 +80,8 @@ public final class CastFeed {
             return;
         }
         lastFrameNs = System.nanoTime();
-        received++;
-        decoded++;
+        received.incrementAndGet();
+        decoded.incrementAndGet();
         JpegDecoder.Decoded old = ready.getAndSet(new JpegDecoder.Decoded(rgba, width, height, false));
         if (old != null) old.free();
         if (closed) {
@@ -99,15 +105,15 @@ public final class CastFeed {
             while (!closed && (jpeg = pending.getAndSet(null)) != null) {
                 JpegDecoder.Decoded frame = JpegDecoder.decode(jpeg);
                 if (frame == null) {
-                    failed++;
+                    failed.incrementAndGet();
                     continue;
                 }
-                decoded++;
+                decoded.incrementAndGet();
                 JpegDecoder.Decoded old = ready.getAndSet(frame);
                 if (old != null) old.free();
             }
         } catch (RuntimeException e) {
-            failed++;
+            failed.incrementAndGet();
             DdBeam.LOGGER.warn("Decoding a cast frame failed: {}", e.toString());
         } finally {
             decoding.set(false);
@@ -136,15 +142,23 @@ public final class CastFeed {
     }
 
     private void upload(JpegDecoder.Decoded frame) {
-        if (texture == null || width != frame.width() || height != frame.height()) {
+        if (texture == null || renderType == null || width != frame.width() || height != frame.height()) {
             releaseTexture();
-            width = frame.width();
-            height = frame.height();
-            texture = Textures.create(width, height);
-            var id = dev.xcrafttm.ddbeam.Ids.beam("cast/" + display + "/" + (++generation));
-            Textures.register(id, texture);
-            textureId = id;
-            renderType = DisplayRenderTypes.INSTANCE.unlit("ddbeam_cast", id);
+            try {
+                int w = frame.width();
+                int h = frame.height();
+                Textures.Tex created = Textures.create(w, h);
+                texture = created;
+                var id = dev.xcrafttm.ddbeam.Ids.beam("cast/" + display + "/" + (++generation));
+                Textures.register(id, created);
+                textureId = id;
+                renderType = DisplayRenderTypes.INSTANCE.unlit("ddbeam_cast", id);
+                width = w;
+                height = h;
+            } catch (RuntimeException e) {
+                releaseTexture();
+                throw e;
+            }
         }
         Textures.write(texture, frame.pixels(), width, height);
         // Dream Displays Lumen lights the room in the cast's colors
@@ -157,6 +171,8 @@ public final class CastFeed {
         texture = null;
         textureId = null;
         renderType = null;
+        width = 0;
+        height = 0;
     }
 
     public boolean hasPicture() {
@@ -168,7 +184,8 @@ public final class CastFeed {
     }
 
     public String stats() {
-        return received + " / " + decoded + " / " + shown + (failed > 0 ? " (" + failed + " bad)" : "") + ", " + width + "x" + height;
+        long bad = failed.get();
+        return received.get() + " / " + decoded.get() + " / " + shown + (bad > 0 ? " (" + bad + " bad)" : "") + ", " + width + "x" + height;
     }
 
     public long shown() {
@@ -191,17 +208,22 @@ public final class CastFeed {
     /** Puts a JPEG frame together from its parts; a frame with a part missing is dropped. */
     static final class FrameParts {
         private int seq = -1, next;
-        private java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+        private final java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
 
         /** The whole frame once its last part arrived, else null. */
         byte[] add(int seq, int part, int parts, byte[] bytes) {
-            if (parts <= 0 || part >= parts || parts > dev.xcrafttm.ddbeam.net.BeamPayloads.MAX_FRAME_BYTES / dev.xcrafttm.ddbeam.net.BeamPayloads.MAX_PART + 1) return null;
+            if (bytes == null || part < 0 || parts <= 0 || part >= parts || parts > BeamPayloads.MAX_PARTS) return null;
             if (part == 0) {
                 this.seq = seq;
                 next = 0;
                 data.reset();
             }
             if (seq != this.seq || part != next) return null;
+            if (data.size() + bytes.length > BeamPayloads.MAX_FRAME_BYTES) {
+                this.seq = -1;
+                data.reset();
+                return null;
+            }
             data.write(bytes, 0, bytes.length);
             next++;
             if (next < parts) return null;

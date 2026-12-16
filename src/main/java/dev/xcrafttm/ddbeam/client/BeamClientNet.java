@@ -4,6 +4,7 @@ import dev.xcrafttm.ddbeam.net.BeamNet;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 //#if MC < 1.20.5
 import dev.xcrafttm.ddbeam.Ids;
+import dev.xcrafttm.ddbeam.net.BeamPayloads;
 import io.netty.buffer.Unpooled;
 import net.minecraft.network.FriendlyByteBuf;
 //#endif
@@ -20,8 +21,14 @@ public final class BeamClientNet {
         //#if MC >= 1.20.5
         ClientPlayNetworking.registerGlobalReceiver(BeamNet.type(channel), (payload, ctx) -> handler.accept(payload.data()));
         //#else
+        int maxBytes = BeamPayloads.maxPacketBytes(channel);
         ClientPlayNetworking.registerGlobalReceiver(Ids.beam(channel), (client, listener, buf, sender) -> {
-            byte[] data = new byte[buf.readableBytes()];
+            int n = buf.readableBytes();
+            if (n > maxBytes) {
+                buf.skipBytes(n);
+                return;
+            }
+            byte[] data = new byte[n];
             buf.readBytes(data);
             client.execute(() -> handler.accept(data));
         });

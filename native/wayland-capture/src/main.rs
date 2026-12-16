@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -78,6 +79,13 @@ fn portal_code(error: &ashpd::Error) -> i32 {
 }
 
 fn main() {
+    // Exit automatically if the parent JVM dies unexpectedly (e.g. SIGKILL / native crash)
+    let parent_pid = unsafe { libc::getppid() };
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+    if unsafe { libc::getppid() } != parent_pid {
+        std::process::exit(0);
+    }
+
     let args = parse_args().unwrap_or_else(|| {
         fail(USAGE, "usage: ddbeam-wayland FPS CURSOR(0|1) TYPES(1 monitor, 2 window) TOKEN_FILE -- FFMPEG ARGS...")
     });
@@ -207,7 +215,12 @@ fn opaque_box(pixels: &[u8], row_bytes: usize, region: (u32, u32, u32, u32)) -> 
     let column_opaque = |px: usize| (top..=bottom).any(|py| alpha(px, py) >= OPAQUE);
     let left = (x..x + w).find(|&px| column_opaque(px)).unwrap_or(x);
     let right = (left..x + w).rev().find(|&px| column_opaque(px)).unwrap_or(left);
-    (left as u32, top as u32, (right - left + 1) as u32, (bottom - top + 1) as u32)
+    let out = (left as u32, top as u32, (right - left + 1) as u32, (bottom - top + 1) as u32);
+    // Avoid collapsing translucent windows (e.g. blurred terminals) down to a tiny opaque icon/badge
+    if (out.2 as u64) * (out.3 as u64) * 4 < (region.2 as u64) * (region.3 as u64) {
+        return region;
+    }
+    out
 }
 
 /// The BMP headers (file header, BITMAPINFOHEADER, bit fields) of a top-down 32-bit picture.
@@ -289,6 +302,34 @@ fn crop_meta_param() -> Option<Vec<u8>> {
         .map(|(cursor, _)| cursor.into_inner())
 }
 
+/// The Buffers parameter that asks PipeWire for CPU-mappable buffers (MemFd / MemPtr) instead of GPU-tiled DMA-BUFs.
+fn buffers_param() -> Option<Vec<u8>> {
+    let data_types = ((1u32 << spa::sys::SPA_DATA_MemFd) | (1u32 << spa::sys::SPA_DATA_MemPtr)) as i32;
+    let object = pw::spa::pod::Object {
+        type_: pw::spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: pw::spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![pw::spa::pod::Property {
+            key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+            flags: pw::spa::pod::PropertyFlags::empty(),
+            value: pw::spa::pod::Value::Int(data_types),
+        }],
+    };
+    pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &pw::spa::pod::Value::Object(object))
+        .ok()
+        .map(|(cursor, _)| cursor.into_inner())
+}
+
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200; // _IOW('b', 0, struct dma_buf_sync) on Linux x86_64/aarch64
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+static MMAP_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// Hands a buffer's pixels (its chunk) to [f]: from memory (MemPtr), or mapped read-only from the buffer's file
 /// descriptor for the copy (MemFd, DmaBuf). PipeWire's own mapping follows the buffer's flags, and screen cast buffers
 /// often come without READABLE, which maps them unreadable.
@@ -304,24 +345,47 @@ fn with_pixels(data: &mut spa::buffer::Data, f: impl FnOnce(&[u8])) {
     let kind = data.type_();
     if kind == spa::buffer::DataType::MemPtr {
         if let Some(bytes) = data.data() {
-            if offset + size <= bytes.len() {
-                f(&bytes[offset..offset + size]);
+            if let Some(end) = offset.checked_add(size) {
+                if end <= bytes.len() {
+                    f(&bytes[offset..end]);
+                }
             }
         }
     } else if kind == spa::buffer::DataType::MemFd || kind == spa::buffer::DataType::DmaBuf {
         if raw.fd < 0 {
             return;
         }
-        let length = raw.mapoffset as usize + raw.maxsize as usize;
-        // SAFETY: a read-only shared mapping of the buffer's memory, unmapped right after the copy
-        let map = unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_SHARED, raw.fd as i32, 0) };
-        if map == libc::MAP_FAILED {
+        let Some(length) = (raw.mapoffset as usize).checked_add(raw.maxsize as usize) else {
+            return;
+        };
+        if length == 0 {
             return;
         }
+        let fd = raw.fd as libc::c_int;
+        // SAFETY: a read-only shared mapping of the buffer's memory, unmapped right after the copy
+        let map = unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+        if map == libc::MAP_FAILED {
+            if !MMAP_WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("ddbeam-wayland: mmap failed for {:?} buffer ({})", kind, std::io::Error::last_os_error());
+            }
+            return;
+        }
+        let is_dmabuf = kind == spa::buffer::DataType::DmaBuf;
+        if is_dmabuf {
+            let sync = DmaBufSync { flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+            unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &sync) };
+        }
         let all = unsafe { std::slice::from_raw_parts(map as *const u8, length) };
-        let start = raw.mapoffset as usize + offset;
-        if start + size <= length {
-            f(&all[start..start + size]);
+        if let Some(start) = (raw.mapoffset as usize).checked_add(offset) {
+            if let Some(end) = start.checked_add(size) {
+                if end <= length {
+                    f(&all[start..end]);
+                }
+            }
+        }
+        if is_dmabuf {
+            let sync = DmaBufSync { flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+            unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &sync) };
         }
         unsafe { libc::munmap(map, length) };
     }
@@ -373,12 +437,17 @@ fn run(fd: OwnedFd, node: u32, fps: u32, window: bool, ffmpeg_args: Vec<String>)
         .state_changed({
             let mainloop = mainloop.clone();
             let state = state.clone();
-            move |_, _, _, new| {
-                if let pw::stream::StreamState::Error(message) = new {
+            move |_, _, old, new| match new {
+                pw::stream::StreamState::Error(message) => {
                     eprintln!("ddbeam-wayland: PipeWire stream: {message}");
                     state.borrow_mut().exit.get_or_insert(PIPEWIRE);
                     mainloop.quit();
                 }
+                pw::stream::StreamState::Unconnected if !matches!(old, pw::stream::StreamState::Unconnected) => {
+                    // Portal session or captured window closed cleanly
+                    mainloop.quit();
+                }
+                _ => {}
             }
         })
         .param_changed({
@@ -407,17 +476,41 @@ fn run(fd: OwnedFd, node: u32, fps: u32, window: bool, ffmpeg_args: Vec<String>)
                 s.trim = window && matches!(info.format(), VideoFormat::BGRA | VideoFormat::RGBA);
                 s.source_width = size.width;
                 s.source_height = size.height;
-                if let Some(meta) = crop_meta_param() {
-                    if let Some(pod) = Pod::from_bytes(&meta) {
-                        let _ = stream.update_params(&mut [pod]);
+                let meta = crop_meta_param();
+                let buffers = buffers_param();
+                let mut update_pods: Vec<&Pod> = Vec::new();
+                if let Some(ref bytes) = buffers {
+                    if let Some(pod) = Pod::from_bytes(bytes) {
+                        update_pods.push(pod);
                     }
+                }
+                if let Some(ref bytes) = meta {
+                    if let Some(pod) = Pod::from_bytes(bytes) {
+                        update_pods.push(pod);
+                    }
+                }
+                if !update_pods.is_empty() {
+                    let _ = stream.update_params(&mut update_pods);
                 }
                 if s.child.is_some() {
                     return;
                 }
                 // the first format: FFmpeg starts
                 let args = s.ffmpeg_args.clone();
-                match Command::new(&args[0]).args(&args[1..]).stdin(Stdio::piped()).spawn() {
+                let mut cmd = Command::new(&args[0]);
+                cmd.args(&args[1..]).stdin(Stdio::piped());
+                let helper_pid = unsafe { libc::getpid() };
+                // Ensure FFmpeg exits too if the helper is killed abruptly
+                unsafe {
+                    cmd.pre_exec(move || {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        if libc::getppid() != helper_pid {
+                            libc::_exit(0);
+                        }
+                        Ok(())
+                    });
+                }
+                match cmd.spawn() {
                     Ok(mut child) => {
                         let mut stdin = child.stdin.take().expect("FFmpeg's stdin");
                         // one frame waits at most: FFmpeg gets the newest one when it is ready for it
@@ -466,6 +559,9 @@ fn run(fd: OwnedFd, node: u32, fps: u32, window: bool, ffmpeg_args: Vec<String>)
                             return;
                         }
                         let (x, y, w, h) = if trim { opaque_box(pixels, source_row, shown) } else { shown };
+                        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+                            return;
+                        }
                         let out_row = w as usize * 4;
                         bmp_header(&mut s.frame, w, h, masks);
                         s.frame.resize(BMP_HEADER + out_row * h as usize, 0);
@@ -644,6 +740,18 @@ mod tests {
     #[test]
     fn keeps_a_picture_without_opaque_pixels() {
         let pixels = vec![0u8; 10 * 8 * 4];
+        assert_eq!(opaque_box(&pixels, 40, (0, 0, 10, 8)), (0, 0, 10, 8));
+    }
+
+    #[test]
+    fn keeps_mostly_translucent_window() {
+        let mut pixels = vec![0u8; 10 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..10 {
+                let i = (y * 10 + x) * 4;
+                pixels[i + 3] = if (4..=5).contains(&x) && (3..=4).contains(&y) { 255 } else { 180 };
+            }
+        }
         assert_eq!(opaque_box(&pixels, 40, (0, 0, 10, 8)), (0, 0, 10, 8));
     }
 }

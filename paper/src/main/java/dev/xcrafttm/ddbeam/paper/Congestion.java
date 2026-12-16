@@ -5,49 +5,80 @@ import io.netty.channel.ChannelOutboundBuffer;
 import org.bukkit.entity.Player;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.logging.Logger;
+import java.util.Optional;
 
 /**
- * How far a player's connection is behind: the bytes the server's Netty has not handed to the socket yet (the video
- * and everything after it, the game's own packets too, wait behind them). The way from the player to the Netty channel
- * (the player, its packet listener, its connection) is found by the fields' types, as their names differ between
- * Paper versions; the channel found must lead to the player's own address. Without it nothing counts as behind.
+ * How far a player's connection is behind: the bytes Netty has not handed to the socket yet.
+ * Works behind Velocity/BungeeCord proxies (no remote-address equality check), caches reflective handles per class
+ * via {@link ClassValue} so NPCs/fake players never disable throttling for real players, and uses thread-safe
+ * Netty water-mark inspection.
  */
 final class Congestion {
-    private final Logger log;
-    private Field[] path;
-    private boolean broken;
-
-    Congestion(Logger log) {
-        this.log = log;
+    private record HandleAccess(Method getHandle, Field[] path) {
     }
 
+    private final ClassValue<Optional<HandleAccess>> accessByClass = new ClassValue<>() {
+        @Override
+        protected Optional<HandleAccess> computeValue(Class<?> type) {
+            try {
+                Method getHandle = type.getMethod("getHandle");
+                return Optional.of(new HandleAccess(getHandle, null));
+            } catch (NoSuchMethodException e) {
+                return Optional.empty();
+            }
+        }
+    };
+
+    private final java.util.concurrent.ConcurrentHashMap<Class<?>, Field[]> resolvedPaths = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<Class<?>> unsupportedHandles = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     long pending(Player player) {
-        if (broken) return 0;
+        if (player == null) return 0;
+        Optional<HandleAccess> access = accessByClass.get(player.getClass());
+        if (access.isEmpty()) return 0;
         try {
-            Object handle = player.getClass().getMethod("getHandle").invoke(player);
-            if (path == null) path = find(handle, player.getAddress());
+            Object handle = access.get().getHandle().invoke(player);
+            if (handle == null) return 0;
+            Class<?> handleClass = handle.getClass();
+            if (unsupportedHandles.contains(handleClass)) return 0;
+            Field[] path = resolvedPaths.get(handleClass);
+            if (path == null) {
+                path = find(handle);
+                if (path == null) {
+                    unsupportedHandles.add(handleClass);
+                    return 0;
+                }
+                resolvedPaths.put(handleClass, path);
+            }
             Object at = handle;
             for (Field f : path) {
                 at = f.get(at);
                 if (at == null) return 0;
             }
-            ChannelOutboundBuffer out = ((Channel) at).unsafe().outboundBuffer();
-            return out == null ? 0 : out.totalPendingWriteBytes();
+            if (!(at instanceof Channel channel)) return 0;
+            return pendingOnChannel(channel);
         } catch (ReflectiveOperationException | RuntimeException e) {
-            broken = true;
-            log.warning("Cannot see how far behind players' connections are, streams are not thinned out: " + e);
             return 0;
         }
     }
 
-    /** Player, packet listener, connection, channel: three fields of game classes, the last one a Netty channel. */
-    private static Field[] find(Object handle, InetSocketAddress address) throws ReflectiveOperationException {
+    private static long pendingOnChannel(Channel channel) {
+        long high = channel.config().getWriteBufferHighWaterMark();
+        long before = channel.bytesBeforeUnwritable();
+        if (before > 0 && high > before) return high - before;
+        if (!channel.isWritable()) {
+            ChannelOutboundBuffer out = channel.unsafe().outboundBuffer();
+            return out != null ? Math.max(high, out.totalPendingWriteBytes()) : high;
+        }
+        return 0;
+    }
+
+    /** Player -> ServerGamePacketListenerImpl -> Connection -> Netty Channel (no remote IP equality check). */
+    private static Field[] find(Object handle) throws ReflectiveOperationException {
         for (Field a : fields(handle.getClass())) {
             Object listener = a.get(handle);
             if (listener == null) continue;
@@ -57,19 +88,13 @@ final class Congestion {
                 for (Field c : fields(connection.getClass())) {
                     if (!Channel.class.isAssignableFrom(c.getType())) continue;
                     Channel channel = (Channel) c.get(connection);
-                    if (channel != null && sameAddress(channel.remoteAddress(), address)) return new Field[]{a, b, c};
+                    if (channel != null) return new Field[]{a, b, c};
                 }
             }
         }
-        throw new NoSuchFieldException("the player's connection");
+        return null;
     }
 
-    private static boolean sameAddress(SocketAddress remote, InetSocketAddress address) {
-        return address == null || remote == null || remote.equals(address)
-                || remote instanceof InetSocketAddress r && r.getPort() == address.getPort() && r.getAddress().equals(address.getAddress());
-    }
-
-    /** The instance fields of [type] and its superclasses that hold game objects. */
     private static List<Field> fields(Class<?> type) {
         List<Field> out = new ArrayList<>();
         for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {

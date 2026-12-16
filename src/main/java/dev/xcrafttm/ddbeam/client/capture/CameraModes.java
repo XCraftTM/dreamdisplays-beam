@@ -34,6 +34,8 @@ public final class CameraModes {
             "(pixel_format|vcodec)=(\\S+)\\s+min s=\\d+x\\d+ fps=[\\d.]+ max s=(\\d+)x(\\d+) fps=([\\d.]+)");
     /** {@code 1920x1080@[1.000000 30.000000]fps}. */
     private static final Pattern AVF_MODE = Pattern.compile("(\\d+)x(\\d+)@\\[[\\d.]+\\s+([\\d.]+)]fps");
+    /** {@code [video4linux2,v4l2 @ 0x..] Compressed:       mjpeg :          Motion-JPEG : 1920x1080 1280x720}. */
+    private static final Pattern V4L2_LINE = Pattern.compile("(?:Raw|Compressed)\\s*:\\s*(\\S+)\\s+:\\s+(.*?)\\s+:\\s+(.+)$");
     private static final Pattern SIZE = Pattern.compile("^(\\d+)x(\\d+)$");
     /** Uncompressed formats before compressed ones of the same size and rate: less work, no decoding. */
     private static final List<String> PREFERRED = List.of("nv12", "yuyv422", "uyvy422", "yuv420p", "mjpeg");
@@ -85,9 +87,18 @@ public final class CameraModes {
     private CameraModes() {
     }
 
+    public static void reset() {
+        MODES.clear();
+    }
+
     /** The camera's modes, best first; null while FFmpeg is still being asked (started by the first call). */
     public static List<Mode> get(CaptureSource camera) {
-        return MODES.computeIfAbsent(camera.name(), name -> CompletableFuture.supplyAsync(() -> list(camera))).getNow(null);
+        CompletableFuture<List<Mode>> fut = MODES.computeIfAbsent(camera.name(),
+                name -> CompletableFuture.supplyAsync(() -> list(camera)));
+        List<Mode> result = fut.getNow(null);
+        // don't poison the cache permanently if the probe failed transiently (e.g. camera busy)
+        if (result != null && result.isEmpty()) MODES.remove(camera.name(), fut);
+        return result;
     }
 
     /** The mode chosen for this camera, null: the camera's own default. */
@@ -130,7 +141,7 @@ public final class CameraModes {
         String os = Sources.os();
         try {
             List<Mode> modes = switch (os) {
-                case "windows" -> parseDshow(Ffmpeg.run(List.of("-f", "dshow", "-list_options", "true", "-i", "video=" + camera.name()), 8000));
+                case "windows" -> parseDshow(Ffmpeg.run(List.of("-f", "dshow", "-list_options", "true", "-i", "video=" + Ffmpeg.dshowEscape(camera.name())), 8000));
                 case "mac" -> parseAvfoundation(Ffmpeg.run(List.of("-f", "avfoundation", "-video_size", "1x1", "-i", camera.index() + ":none"), 8000));
                 default -> parseV4l2(Ffmpeg.run(List.of("-f", "v4l2", "-list_formats", "all", "-i", camera.name()), 8000));
             };
@@ -174,11 +185,10 @@ public final class CameraModes {
     static List<Mode> parseV4l2(String out) {
         Map<String, Mode> best = new LinkedHashMap<>();
         for (String line : out.split("\\R")) {
-            if (!line.contains("Raw") && !line.contains("Compressed")) continue;
-            String[] parts = line.split(" : ");
-            if (parts.length < 4 || parts[2].contains("Emulated")) continue;
-            String format = parts[1].trim();
-            for (String size : parts[parts.length - 1].trim().split("\\s+")) {
+            Matcher m = V4L2_LINE.matcher(line);
+            if (!m.find() || m.group(2).contains("Emulated")) continue;
+            String format = m.group(1).trim();
+            for (String size : m.group(3).trim().split("\\s+")) {
                 Matcher s = SIZE.matcher(size);
                 if (!s.matches()) continue;
                 Mode mode = new Mode(Integer.parseInt(s.group(1)), Integer.parseInt(s.group(2)), "", format, false);
@@ -186,7 +196,7 @@ public final class CameraModes {
                 // pictures are usually the slow ones)
                 String key = mode.width() + "x" + mode.height();
                 Mode old = best.get(key);
-                if (old == null || format.equals("mjpeg") && !old.format().equals("mjpeg")) best.put(key, mode);
+                if (old == null || (format.equals("mjpeg") && !old.format().equals("mjpeg"))) best.put(key, mode);
             }
         }
         return sorted(best.values());

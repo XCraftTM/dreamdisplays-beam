@@ -40,22 +40,35 @@ public final class Textures {
 
     /** Version-neutral handle to one Beam GPU texture. */
     public static final class Tex implements AutoCloseable {
+        private boolean closed;
         //#if MC >= 26.4
         final GpuTexture texture;
         final TextureResources resources;
 
         Tex(int width, int height) {
             GpuDevice device = RenderSystem.getDevice();
-            this.texture = device.createTexture("ddbeam",
+            GpuTexture tex = device.createTexture("ddbeam",
                     GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING,
                     GpuFormat.RGBA8_UNORM, width, height, 1, 1);
-            GpuTextureView view = device.createTextureView(this.texture);
-            GpuSampler sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-            this.resources = new TextureResources(this.texture, view, sampler);
+            GpuTextureView view = null;
+            try {
+                view = device.createTextureView(tex);
+                GpuSampler sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
+                this.texture = tex;
+                this.resources = new TextureResources(tex, view, sampler);
+            } catch (Throwable t) {
+                if (view != null) {
+                    try { view.close(); } catch (Throwable ignored) {}
+                }
+                try { tex.close(); } catch (Throwable ignored) {}
+                throw t;
+            }
         }
 
         @Override
         public void close() {
+            if (closed) return;
+            closed = true;
             resources.close();
         }
         //#else
@@ -67,6 +80,8 @@ public final class Textures {
 
         @Override
         public void close() {
+            if (closed) return;
+            closed = true;
             texture.close();
         }
         //#endif
@@ -129,8 +144,12 @@ public final class Textures {
             Minecraft.getInstance().getTextureManager().release((net.minecraft.resources.ResourceLocation) id);
             //#endif
         }
-        //#if MC >= 26.4
+        // On 26.4+, ExternalTextureProvider does not own TextureResources; on < 1.20, TextureManager.release does not
+        // close DynamicTexture's NativeImage; and if registration never completed (id == null), close directly.
+        //#if MC >= 26.4 || MC < 1.20
         if (tex != null) tex.close();
+        //#else
+        if (id == null && tex != null) tex.close();
         //#endif
     }
 

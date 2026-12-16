@@ -26,6 +26,9 @@ def fail(code, message):
     sys.exit(code)
 
 
+if len(sys.argv) < 8:
+    fail(64, "usage: wayland-cast.py WIDTH HEIGHT FPS JPEG_QUALITY CURSOR TYPES TOKEN_FILE")
+
 try:
     import gi
     gi.require_version("Gio", "2.0")
@@ -34,27 +37,53 @@ try:
 except Exception as e:  # noqa: BLE001
     fail(3, "PyGObject (python3-gi) is missing: %s" % e)
 
-if shutil.which("gst-launch-1.0") is None:
-    fail(4, "gst-launch-1.0 (GStreamer) is missing")
+if shutil.which("gst-launch-1.0") is None or shutil.which("gst-inspect-1.0") is None:
+    fail(4, "GStreamer (gst-launch-1.0 / gst-inspect-1.0) is missing")
+
 inspect = subprocess.run(["gst-inspect-1.0", "pipewiresrc"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          universal_newlines=True)
 if inspect.returncode != 0:
     fail(4, "GStreamer's PipeWire plugin (pipewiresrc) is missing")
+for element in ("jpegenc", "multipartmux"):
+    check = subprocess.run(["gst-inspect-1.0", element], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if check.returncode != 0:
+        fail(4, "GStreamer plugin '%s' (gst-plugins-good) is missing" % element)
 # newer pipewiresrc only: resend the last frame while the screen does not change
 keepalive = ["keepalive-time=1000"] if "keepalive-time" in inspect.stdout else []
 
-width, height, fps, quality, cursor, types, token_file = (
-    int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "1", int(sys.argv[6]),
-    sys.argv[7])
+try:
+    width, height, fps, quality, cursor, types, token_file = (
+        int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "1", int(sys.argv[6]),
+        sys.argv[7])
+except ValueError as e:
+    fail(64, "invalid numeric argument: %s" % e)
 
 PORTAL = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
 SCREENCAST = "org.freedesktop.portal.ScreenCast"
 
-bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+try:
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+except Exception as e:  # noqa: BLE001
+    fail(5, "Could not connect to D-Bus session bus: %s" % e)
 sender = bus.get_unique_name()[1:].replace(".", "_")
 loop = GLib.MainLoop()
 counter = [0]
+child = None
+
+
+def stop(*_):
+    if child is not None:
+        child.terminate()
+        try:
+            child.wait(0.8)
+        except subprocess.TimeoutExpired:
+            child.kill()
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
 
 
 def token():
@@ -72,7 +101,7 @@ def prop(name, default):
         return default
 
 
-def request(method, args, signature, handle):
+def request(method, args, signature, handle, timeout_s=120):
     """Calls a portal method that answers through a Request object's Response signal."""
     path = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, handle)
     answer = {}
@@ -83,17 +112,27 @@ def request(method, args, signature, handle):
         answer["results"] = results
         loop.quit()
 
+    def on_timeout():
+        answer["timeout"] = True
+        loop.quit()
+        return False
+
     # subscribe before calling, so a quick answer is not missed
     sub = bus.signal_subscribe(PORTAL, "org.freedesktop.portal.Request", "Response", path, None,
                                Gio.DBusSignalFlags.NONE, on_response, None)
+    timer = GLib.timeout_add_seconds(timeout_s, on_timeout)
     try:
         bus.call_sync(PORTAL, PATH, SCREENCAST, method, GLib.Variant(signature, args), None,
                       Gio.DBusCallFlags.NONE, -1, None)
     except Exception as e:  # noqa: BLE001
+        GLib.source_remove(timer)
         bus.signal_unsubscribe(sub)
         fail(5, "%s failed: %s" % (method, e))
     loop.run()
+    GLib.source_remove(timer)
     bus.signal_unsubscribe(sub)
+    if answer.get("timeout"):
+        fail(5, "%s timed out waiting for desktop portal" % method)
     return answer.get("response", 2), answer.get("results", {})
 
 
@@ -104,10 +143,12 @@ handle = token()
 response, results = request("CreateSession", ({
     "handle_token": GLib.Variant("s", handle),
     "session_handle_token": GLib.Variant("s", token()),
-},), "(a{sv})", handle)
+},), "(a{sv})", handle, timeout_s=30)
 if response != 0:
     fail(5, "CreateSession was refused (%d)" % response)
-session = results["session_handle"]
+session = results.get("session_handle")
+if not session:
+    fail(5, "CreateSession returned no session_handle")
 
 options = {
     "types": GLib.Variant("u", types),
@@ -129,12 +170,12 @@ if version >= 4:
         pass
 handle = token()
 options["handle_token"] = GLib.Variant("s", handle)
-response, _ = request("SelectSources", (session, options), "(oa{sv})", handle)
+response, _ = request("SelectSources", (session, options), "(oa{sv})", handle, timeout_s=30)
 if response != 0:
     fail(2 if response == 1 else 5, "SelectSources ended with %d" % response)
 
 handle = token()
-response, results = request("Start", (session, "", {"handle_token": GLib.Variant("s", handle)}), "(osa{sv})", handle)
+response, results = request("Start", (session, "", {"handle_token": GLib.Variant("s", handle)}), "(osa{sv})", handle, timeout_s=180)
 if response != 0:
     fail(2 if response == 1 else 5, "Start ended with %d" % response)
 streams = results.get("streams") or []
@@ -143,16 +184,21 @@ if not streams:
 node = streams[0][0]
 if "restore_token" in results:
     try:
-        os.makedirs(os.path.dirname(token_file), exist_ok=True)
+        token_dir = os.path.dirname(token_file)
+        if token_dir:
+            os.makedirs(token_dir, exist_ok=True)
         with open(token_file, "w") as f:
             f.write(results["restore_token"])
     except OSError:
         pass
 
-reply, fds = bus.call_with_unix_fd_list_sync(PORTAL, PATH, SCREENCAST, "OpenPipeWireRemote",
-                                             GLib.Variant("(oa{sv})", (session, {})), GLib.VariantType("(h)"),
-                                             Gio.DBusCallFlags.NONE, -1, None, None)
-fd = fds.get(reply.unpack()[0])
+try:
+    reply, fds = bus.call_with_unix_fd_list_sync(PORTAL, PATH, SCREENCAST, "OpenPipeWireRemote",
+                                                 GLib.Variant("(oa{sv})", (session, {})), GLib.VariantType("(h)"),
+                                                 Gio.DBusCallFlags.NONE, -1, None, None)
+    fd = fds.get(reply.unpack()[0])
+except Exception as e:  # noqa: BLE001
+    fail(5, "OpenPipeWireRemote failed: %s" % e)
 
 pipeline = [
     "gst-launch-1.0", "-q",
@@ -167,18 +213,12 @@ pipeline = [
     "!", "multipartmux", "boundary=ffmpeg",
     "!", "fdsink", "fd=1", "sync=false",
 ]
-child = subprocess.Popen(pipeline, pass_fds=(fd,))
-
-
-def stop(*_):
-    child.terminate()
+try:
+    child = subprocess.Popen(pipeline, pass_fds=(fd,))
+finally:
     try:
-        child.wait(2)
-    except subprocess.TimeoutExpired:
-        child.kill()
-    sys.exit(0)
+        os.close(fd)
+    except OSError:
+        pass
 
-
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
 sys.exit(child.wait())

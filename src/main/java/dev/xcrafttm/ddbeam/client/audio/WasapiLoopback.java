@@ -1,14 +1,16 @@
 package dev.xcrafttm.ddbeam.client.audio;
 
-import com.sun.jna.Callback;
 import com.sun.jna.CallbackReference;
 import com.sun.jna.Function;
 import com.sun.jna.Memory;
 import com.sun.jna.Native;
 import com.sun.jna.NativeLibrary;
 import com.sun.jna.Pointer;
+import com.sun.jna.win32.StdCallLibrary;
 import dev.xcrafttm.ddbeam.DdBeam;
 
+import java.lang.ref.Reference;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +30,14 @@ public final class WasapiLoopback implements AudioCapture {
     private static final String IID_AUDIO_CLIENT = "1CB9AD4C-DBFA-4C32-B178-C2F568A703B2";
     private static final String IID_AUDIO_CAPTURE_CLIENT = "C8ADBD64-E71E-48A0-A4DE-185C395CD317";
 
+    private static final byte[] IID_IUNKNOWN = guidBytes("00000000-0000-0000-C000-000000000046");
+    private static final byte[] IID_AGILE_OBJECT = guidBytes("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90");
+    private static final byte[] IID_ACTIVATE_HANDLER = guidBytes("41D949AB-9862-444A-80F6-C261334DA5EB");
+    private static final byte[] SUBTYPE_PCM = guidBytes("00000001-0000-0010-8000-00AA00389B71");
+    private static final byte[] SUBTYPE_IEEE_FLOAT = guidBytes("00000003-0000-0010-8000-00AA00389B71");
+
+    private static final int E_NOINTERFACE = 0x80004002;
+    private static final int E_POINTER = 0x80004003;
     private static final int CLSCTX_ALL = 0x17;
     private static final int STREAMFLAGS = 0x00020000 /* LOOPBACK */ | 0x00040000 /* EVENTCALLBACK */
             | 0x80000000 /* AUTOCONVERTPCM */ | 0x08000000 /* SRC_DEFAULT_QUALITY */;
@@ -40,23 +50,31 @@ public final class WasapiLoopback implements AudioCapture {
 
     private static volatile CompletableFuture<Pointer> activation;
 
-    // the completion handler of ActivateAudioInterfaceAsync: a COM object made of callbacks, kept alive here
-    private interface QueryInterface extends Callback {
+    // the completion handler of ActivateAudioInterfaceAsync: a COM object made of stdcall callbacks, kept alive here
+    private interface QueryInterface extends StdCallLibrary.StdCallCallback {
         int invoke(Pointer self, Pointer riid, Pointer ppv);
     }
 
-    private interface AddRef extends Callback {
+    private interface AddRef extends StdCallLibrary.StdCallCallback {
         int invoke(Pointer self);
     }
 
-    private interface ActivateCompleted extends Callback {
+    private interface ActivateCompleted extends StdCallLibrary.StdCallCallback {
         int invoke(Pointer self, Pointer operation);
     }
 
     private static final QueryInterface QI = (self, riid, ppv) -> {
-        // IUnknown, IAgileObject and IActivateAudioInterfaceCompletionHandler are all this one object
-        ppv.setPointer(0, self);
-        return 0;
+        if (ppv == null) return E_POINTER;
+        if (riid != null) {
+            byte[] wanted = riid.getByteArray(0, 16);
+            if (Arrays.equals(wanted, IID_IUNKNOWN) || Arrays.equals(wanted, IID_AGILE_OBJECT)
+                    || Arrays.equals(wanted, IID_ACTIVATE_HANDLER)) {
+                ppv.setPointer(0, self);
+                return 0;
+            }
+        }
+        ppv.setPointer(0, null);
+        return E_NOINTERFACE;
     };
     private static final AddRef REF = self -> 1;
     private static final ActivateCompleted DONE = (self, operation) -> {
@@ -72,6 +90,7 @@ public final class WasapiLoopback implements AudioCapture {
     private final long pid;
     private final boolean include;
     private volatile boolean closed;
+    private volatile Thread worker;
     /** "process" when the game is left out, "device" for the plain loopback. */
     private volatile String mode = "";
 
@@ -100,6 +119,7 @@ public final class WasapiLoopback implements AudioCapture {
         WasapiLoopback capture = new WasapiLoopback(sink, onError, pid, include);
         Thread thread = new Thread(capture::run, "ddbeam-audio-wasapi");
         thread.setDaemon(true);
+        capture.worker = thread;
         thread.start();
         return capture;
     }
@@ -111,29 +131,46 @@ public final class WasapiLoopback implements AudioCapture {
     @Override
     public void close() {
         closed = true;
+        Thread t = worker;
+        if (t != null) t.interrupt();
     }
 
     // ---- native helpers ----
 
     private static Function fn(String lib, String name) {
-        return NativeLibrary.getInstance(lib).getFunction(name);
+        return NativeLibrary.getInstance(lib).getFunction(name, Function.ALT_CONVENTION);
     }
 
-    private static Memory guid(String text) {
+    private static byte[] guidBytes(String text) {
         String[] p = text.split("-");
-        Memory g = new Memory(16);
-        g.setInt(0, Integer.parseUnsignedInt(p[0], 16));
-        g.setShort(4, (short) Integer.parseInt(p[1], 16));
-        g.setShort(6, (short) Integer.parseInt(p[2], 16));
+        byte[] g = new byte[16];
+        int d1 = Integer.parseUnsignedInt(p[0], 16);
+        int d2 = Integer.parseInt(p[1], 16);
+        int d3 = Integer.parseInt(p[2], 16);
+        g[0] = (byte) d1;
+        g[1] = (byte) (d1 >> 8);
+        g[2] = (byte) (d1 >> 16);
+        g[3] = (byte) (d1 >> 24);
+        g[4] = (byte) d2;
+        g[5] = (byte) (d2 >> 8);
+        g[6] = (byte) d3;
+        g[7] = (byte) (d3 >> 8);
         String rest = p[3] + p[4];
-        for (int i = 0; i < 8; i++) g.setByte(8 + i, (byte) Integer.parseInt(rest.substring(2 * i, 2 * i + 2), 16));
+        for (int i = 0; i < 8; i++) g[8 + i] = (byte) Integer.parseInt(rest.substring(2 * i, 2 * i + 2), 16);
         return g;
     }
 
-    /** Method {@code index} of a COM object's vtable. */
+    private static Memory guid(String text) {
+        byte[] bytes = guidBytes(text);
+        Memory g = new Memory(16);
+        g.write(0, bytes, 0, 16);
+        return g;
+    }
+
+    /** Method {@code index} of a COM object's vtable (stdcall on x86, x64 ABI on x64). */
     private static Function method(Pointer obj, int index) {
         Pointer vtbl = obj.getPointer(0);
-        return Function.getFunction(vtbl.getPointer((long) index * Native.POINTER_SIZE));
+        return Function.getFunction(vtbl.getPointer((long) index * Native.POINTER_SIZE), Function.ALT_CONVENTION);
     }
 
     private static int com(Pointer obj, int index, Object... args) {
@@ -178,31 +215,42 @@ public final class WasapiLoopback implements AudioCapture {
             params.setInt(0, 1);
             params.setInt(4, (int) pid);
             params.setInt(8, include ? 0 : 1);
-            // PROPVARIANT holding a VT_BLOB of those
-            Memory prop = new Memory(24);
+            // PROPVARIANT holding a VT_BLOB of those (offset 8 = cbSize, 8 + POINTER_SIZE = pBlobData on x86 and x64)
+            Memory prop = new Memory(8L + 2L * Native.POINTER_SIZE);
             prop.clear();
             prop.setShort(0, (short) 65);
             prop.setInt(8, 12);
-            prop.setPointer(16, params);
+            prop.setPointer(8L + Native.POINTER_SIZE, params);
             Memory path = new Memory(("VAD\\Process_Loopback".length() + 1) * 2L);
             path.setWideString(0, "VAD\\Process_Loopback");
+            Memory iid = guid(IID_AUDIO_CLIENT);
             Memory op = out();
             CompletableFuture<Pointer> pending = new CompletableFuture<>();
             synchronized (WasapiLoopback.class) {
                 activation = pending;
-                int hr = activate.invokeInt(new Object[]{path, guid(IID_AUDIO_CLIENT), prop, completionHandler(), op});
-                if (hr < 0) throw new IllegalStateException("ActivateAudioInterfaceAsync 0x" + Integer.toHexString(hr));
-                Pointer operation = pending.get(5, TimeUnit.SECONDS);
-                activation = null;
-                Memory result = new Memory(4);
-                Memory unknown = out();
-                com(operation, 3, result, unknown);
-                release(op.getPointer(0));
-                if (result.getInt(0) < 0) throw new IllegalStateException("activation 0x" + Integer.toHexString(result.getInt(0)));
-                return unknown.getPointer(0);
+                try {
+                    int hr = activate.invokeInt(new Object[]{path, iid, prop, completionHandler(), op});
+                    if (hr < 0) throw new IllegalStateException("ActivateAudioInterfaceAsync 0x" + Integer.toHexString(hr));
+                    Pointer operation = pending.get(5, TimeUnit.SECONDS);
+                    if (operation == null) throw new IllegalStateException("null activation operation");
+                    Memory result = new Memory(4);
+                    result.clear();
+                    Memory unknown = out();
+                    int resHr = com(operation, 3, result, unknown);
+                    if (resHr < 0) throw new IllegalStateException("GetActivateResult 0x" + Integer.toHexString(resHr));
+                    int actHr = result.getInt(0);
+                    if (actHr < 0) throw new IllegalStateException("activation 0x" + Integer.toHexString(actHr));
+                    return unknown.getPointer(0);
+                } finally {
+                    activation = null;
+                    release(op.getPointer(0));
+                    Reference.reachabilityFence(params);
+                    Reference.reachabilityFence(prop);
+                    Reference.reachabilityFence(path);
+                    Reference.reachabilityFence(iid);
+                }
             }
         } catch (Throwable e) {
-            activation = null;
             DdBeam.LOGGER.info("Process loopback not available ({}); capturing the whole output device", e.toString());
             return null;
         }
@@ -211,18 +259,25 @@ public final class WasapiLoopback implements AudioCapture {
     /** IAudioClient of the default output device (plain loopback, includes the game). */
     private static Pointer deviceLoopback() {
         Memory enumerator = out();
-        int hr = fn("ole32", "CoCreateInstance").invokeInt(new Object[]{guid(CLSID_MM_DEVICE_ENUMERATOR), null, CLSCTX_ALL,
-                guid(IID_MM_DEVICE_ENUMERATOR), enumerator});
-        if (hr < 0) throw new IllegalStateException("CoCreateInstance 0x" + Integer.toHexString(hr));
-        Memory device = out();
-        hr = com(enumerator.getPointer(0), 4, 0, 0, device);
-        release(enumerator.getPointer(0));
-        if (hr < 0) throw new IllegalStateException("GetDefaultAudioEndpoint 0x" + Integer.toHexString(hr));
-        Memory client = out();
-        hr = com(device.getPointer(0), 3, guid(IID_AUDIO_CLIENT), CLSCTX_ALL, null, client);
-        release(device.getPointer(0));
-        if (hr < 0) throw new IllegalStateException("IMMDevice.Activate 0x" + Integer.toHexString(hr));
-        return client.getPointer(0);
+        Pointer enumPtr = null;
+        Pointer devPtr = null;
+        try {
+            int hr = fn("ole32", "CoCreateInstance").invokeInt(new Object[]{guid(CLSID_MM_DEVICE_ENUMERATOR), null, CLSCTX_ALL,
+                    guid(IID_MM_DEVICE_ENUMERATOR), enumerator});
+            if (hr < 0) throw new IllegalStateException("CoCreateInstance 0x" + Integer.toHexString(hr));
+            enumPtr = enumerator.getPointer(0);
+            Memory device = out();
+            hr = com(enumPtr, 4, 0, 0, device);
+            if (hr < 0) throw new IllegalStateException("GetDefaultAudioEndpoint 0x" + Integer.toHexString(hr));
+            devPtr = device.getPointer(0);
+            Memory client = out();
+            hr = com(devPtr, 3, guid(IID_AUDIO_CLIENT), CLSCTX_ALL, null, client);
+            if (hr < 0) throw new IllegalStateException("IMMDevice.Activate 0x" + Integer.toHexString(hr));
+            return client.getPointer(0);
+        } finally {
+            release(devPtr);
+            release(enumPtr);
+        }
     }
 
     /** 48 kHz, stereo, 16 bit PCM (WAVEFORMATEX). */
@@ -238,16 +293,32 @@ public final class WasapiLoopback implements AudioCapture {
         return f;
     }
 
+    private static float readSample(Pointer pcm, long at, int bits, boolean isFloat) {
+        if (isFloat) return pcm.getFloat(at) * 32767f;
+        return switch (bits) {
+            case 16 -> pcm.getShort(at);
+            case 24 -> {
+                int b0 = pcm.getByte(at) & 0xFF;
+                int b1 = pcm.getByte(at + 1) & 0xFF;
+                int b2 = pcm.getByte(at + 2);
+                yield ((b2 << 16) | (b1 << 8) | b0) / 256f;
+            }
+            case 32 -> pcm.getInt(at) / 65536f;
+            default -> 0f;
+        };
+    }
+
     private void run() {
         Pointer client = null, capture = null, event = null;
         boolean comStarted = false;
         try {
-            fn("ole32", "CoInitializeEx").invokeInt(new Object[]{null, 0});
-            comStarted = true;
+            int comHr = fn("ole32", "CoInitializeEx").invokeInt(new Object[]{null, 0});
+            if (comHr >= 0) comStarted = true;
             Memory fmt = format();
             int channels = 2, bits = 16;
             boolean isFloat = false;
             client = processLoopback(pid, include);
+            if (closed) return;
             int hr = -1;
             if (client != null) {
                 hr = com(client, AC_INITIALIZE, 0, STREAMFLAGS, 2_000_000L, 0L, fmt, null);
@@ -262,24 +333,47 @@ public final class WasapiLoopback implements AudioCapture {
             if (client == null && include) throw new IllegalStateException("application audio needs Windows 10 2004 or newer");
             if (client == null) {
                 client = deviceLoopback();
+                if (closed) return;
                 hr = com(client, AC_INITIALIZE, 0, STREAMFLAGS, 2_000_000L, 0L, fmt, null);
                 if (hr < 0) {
                     // no format conversion here: take the device's own mix format
                     Memory mixOut = out();
-                    com(client, AC_GET_MIX_FORMAT, mixOut);
+                    int mixHr = com(client, AC_GET_MIX_FORMAT, mixOut);
+                    if (mixHr < 0) throw new IllegalStateException("GetMixFormat 0x" + Integer.toHexString(mixHr));
                     Pointer mix = mixOut.getPointer(0);
-                    channels = mix.getShort(2);
-                    bits = mix.getShort(14);
-                    int tag = mix.getShort(0) & 0xFFFF;
-                    isFloat = tag == 3 || (tag == 0xFFFE && bits == 32);
-                    if (mix.getInt(4) != RATE) throw new IllegalStateException("device rate " + mix.getInt(4) + " Hz");
-                    hr = com(client, AC_INITIALIZE, 0, STREAMFLAGS & ~0x88000000, 2_000_000L, 0L, mix, null);
+                    if (mix == null) throw new IllegalStateException("GetMixFormat returned null");
+                    try {
+                        channels = mix.getShort(2) & 0xFFFF;
+                        bits = mix.getShort(14) & 0xFFFF;
+                        int tag = mix.getShort(0) & 0xFFFF;
+                        if (tag == 3) {
+                            isFloat = true;
+                        } else if (tag == 1) {
+                            isFloat = false;
+                        } else if (tag == 0xFFFE && (mix.getShort(16) & 0xFFFF) >= 22) {
+                            byte[] sub = mix.getByteArray(24, 16);
+                            if (Arrays.equals(sub, SUBTYPE_IEEE_FLOAT)) isFloat = true;
+                            else if (Arrays.equals(sub, SUBTYPE_PCM)) isFloat = false;
+                            else throw new IllegalStateException("unsupported WASAPI SubFormat");
+                        } else {
+                            throw new IllegalStateException("unsupported WASAPI format tag 0x" + Integer.toHexString(tag));
+                        }
+                        if (channels < 1 || (isFloat ? bits != 32 : (bits != 16 && bits != 24 && bits != 32))) {
+                            throw new IllegalStateException("unsupported WASAPI sample format: " + channels + "ch " + bits + "bit " + (isFloat ? "float" : "int"));
+                        }
+                        if (mix.getInt(4) != RATE) throw new IllegalStateException("device rate " + mix.getInt(4) + " Hz");
+                        hr = com(client, AC_INITIALIZE, 0, STREAMFLAGS & ~0x88000000, 2_000_000L, 0L, mix, null);
+                    } finally {
+                        fn("ole32", "CoTaskMemFree").invoke(Void.class, new Object[]{mix});
+                    }
                 }
                 if (hr < 0) throw new IllegalStateException("IAudioClient.Initialize 0x" + Integer.toHexString(hr));
                 mode = "device";
             }
             event = fn("kernel32", "CreateEventW").invokePointer(new Object[]{null, 0, 0, null});
-            com(client, AC_SET_EVENT, event);
+            if (event == null) throw new IllegalStateException("CreateEventW failed");
+            hr = com(client, AC_SET_EVENT, event);
+            if (hr < 0) throw new IllegalStateException("SetEventHandle 0x" + Integer.toHexString(hr));
             Memory captureOut = out();
             hr = com(client, AC_GET_SERVICE, guid(IID_AUDIO_CAPTURE_CLIENT), captureOut);
             if (hr < 0) throw new IllegalStateException("GetService 0x" + Integer.toHexString(hr));
@@ -292,32 +386,35 @@ public final class WasapiLoopback implements AudioCapture {
             Function nextPacket = method(capture, CC_NEXT_PACKET), getBuffer = method(capture, CC_GET_BUFFER),
                     releaseBuffer = method(capture, CC_RELEASE_BUFFER);
             Memory packet = new Memory(4), data = out(), frames = new Memory(4), flags = new Memory(4);
-            int frameBytes = channels * bits / 8;
+            int sampleBytes = bits / 8;
+            int frameBytes = channels * sampleBytes;
             while (!closed) {
                 wait.invokeInt(new Object[]{event, 20});
                 while (!closed) {
                     if (nextPacket.invokeInt(new Object[]{capture, packet}) < 0) throw new IllegalStateException("capture lost");
                     if (packet.getInt(0) == 0) break;
-                    if (getBuffer.invokeInt(new Object[]{capture, data, frames, flags, null, null}) < 0) break;
+                    if (getBuffer.invokeInt(new Object[]{capture, data, frames, flags, null, null}) != 0) break;
                     int n = frames.getInt(0);
-                    short[] mono = new short[n];
-                    if ((flags.getInt(0) & BUFFER_FLAG_SILENT) == 0 && n > 0) {
-                        Pointer pcm = data.getPointer(0);
-                        for (int i = 0; i < n; i++) {
-                            long at = (long) i * frameBytes;
-                            float l, r;
-                            if (isFloat) {
-                                l = pcm.getFloat(at) * 32767f;
-                                r = channels > 1 ? pcm.getFloat(at + 4) * 32767f : l;
-                            } else {
-                                l = pcm.getShort(at);
-                                r = channels > 1 ? pcm.getShort(at + 2) : l;
+                    short[] mono = null;
+                    try {
+                        if (n > 0) {
+                            mono = new short[n];
+                            if ((flags.getInt(0) & BUFFER_FLAG_SILENT) == 0) {
+                                Pointer pcm = data.getPointer(0);
+                                if (pcm != null) {
+                                    for (int i = 0; i < n; i++) {
+                                        long at = (long) i * frameBytes;
+                                        float l = readSample(pcm, at, bits, isFloat);
+                                        float r = channels > 1 ? readSample(pcm, at + sampleBytes, bits, isFloat) : l;
+                                        mono[i] = (short) Math.max(-32768, Math.min(32767, Math.round((l + r) * 0.5f)));
+                                    }
+                                }
                             }
-                            mono[i] = (short) Math.max(-32768, Math.min(32767, (int) ((l + r) * 0.5f)));
                         }
+                    } finally {
+                        releaseBuffer.invokeInt(new Object[]{capture, n});
                     }
-                    releaseBuffer.invokeInt(new Object[]{capture, n});
-                    if (n > 0) sink.accept(mono);
+                    if (mono != null) sink.accept(mono);
                 }
             }
             com(client, AC_STOP);

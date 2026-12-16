@@ -14,7 +14,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class PlaceholderLayerMixin {
     @Inject(method = "draw", at = @At("HEAD"), cancellable = true, require = 0)
     private void ddbeam$hidePlaceholderWhileCasting(DisplayScreen screen, LayerCanvas canvas, CallbackInfo ci) {
-        if (Casts.renderTypeFor(screen.getUuid()) != null) {
+        if (Casts.covers(screen.getUuid())) {
             ci.cancel();
         }
     }

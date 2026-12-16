@@ -40,9 +40,14 @@ public final class BeamNet {
         return TYPES.computeIfAbsent(channel, c -> new CustomPacketPayload.Type<>(Ids.beam(c)));
     }
 
-    private static StreamCodec<RegistryFriendlyByteBuf, Raw> codec(CustomPacketPayload.Type<Raw> type) {
+    private static StreamCodec<RegistryFriendlyByteBuf, Raw> codec(CustomPacketPayload.Type<Raw> type, int maxBytes) {
         return StreamCodec.of((buf, raw) -> buf.writeBytes(raw.data()), buf -> {
-            byte[] data = new byte[buf.readableBytes()];
+            int n = buf.readableBytes();
+            if (n > maxBytes) {
+                buf.skipBytes(n);
+                return new Raw(type, new byte[0]);
+            }
+            byte[] data = new byte[n];
             buf.readBytes(data);
             return new Raw(type, data);
         });
@@ -59,18 +64,29 @@ public final class BeamNet {
         var toServer = PayloadTypeRegistry.playC2S();
         var toClient = PayloadTypeRegistry.playS2C();
         //#endif
-        for (String channel : BeamPayloads.TO_SERVER) toServer.register(type(channel), codec(type(channel)));
-        for (String channel : BeamPayloads.TO_CLIENT) toClient.register(type(channel), codec(type(channel)));
+        for (String channel : BeamPayloads.TO_SERVER) {
+            toServer.register(type(channel), codec(type(channel), BeamPayloads.maxPacketBytes(channel)));
+        }
+        for (String channel : BeamPayloads.TO_CLIENT) {
+            toClient.register(type(channel), codec(type(channel), BeamPayloads.maxPacketBytes(channel)));
+        }
         //#endif
     }
 
     public static void receive(String channel, ServerHandler handler) {
+        int maxBytes = BeamPayloads.maxPacketBytes(channel);
         //#if MC >= 1.20.5
         // Fabric runs play payload handlers on the server thread
-        ServerPlayNetworking.registerGlobalReceiver(type(channel), (payload, ctx) -> handler.handle(ctx.player(), payload.data()));
+        ServerPlayNetworking.registerGlobalReceiver(type(channel), (payload, ctx) -> {
+            if (payload.data().length > 0 && payload.data().length <= maxBytes) {
+                handler.handle(ctx.player(), payload.data());
+            }
+        });
         //#else
         ServerPlayNetworking.registerGlobalReceiver(Ids.beam(channel), (server, player, listener, buf, sender) -> {
-            byte[] data = new byte[buf.readableBytes()];
+            int n = buf.readableBytes();
+            if (n <= 0 || n > maxBytes) return;
+            byte[] data = new byte[n];
             buf.readBytes(data);
             server.execute(() -> handler.handle(player, data));
         });

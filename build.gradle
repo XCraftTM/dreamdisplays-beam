@@ -47,6 +47,7 @@ preprocessSources(['src/main/java'], ['**/*.java'])
 preprocessSources(['src/testmod/java'], ['**/*.java'], [], 'testmod')
 
 dependencies {
+    implementation project(':common')
     minecraft "com.mojang:minecraft:${mc}"
     if (obfuscated) {
         mappings loom.officialMojangMappings()
@@ -130,7 +131,8 @@ loom {
 }
 
 processResources {
-    def props = [version: project.version, minecraft: "~${mc}", java: javaRelease, mixinJava: Math.min(javaRelease, 21),
+    def mcRange = deps.getProperty('minecraft_range', "~${mc}")
+    def props = [version: project.version, minecraft: mcRange, java: javaRelease, mixinJava: Math.min(javaRelease, 21),
                  accessWidener: accessWidener.exists() ? '"accessWidener": "ddbeam.accesswidener",' : '']
     if (accessWidener.exists()) from(accessWidener) { rename { 'ddbeam.accesswidener' } }
     inputs.properties props
@@ -140,6 +142,13 @@ processResources {
 tasks.withType(JavaCompile).configureEach {
     it.options.release = javaRelease
     it.options.encoding = 'UTF-8'
+}
+
+evaluationDependsOn(':common')
+
+jar {
+    dependsOn project(':common').tasks.named('classes')
+    from(project(':common').sourceSets.main.output)
 }
 
 // obfuscated versions: the remapped jar is the release

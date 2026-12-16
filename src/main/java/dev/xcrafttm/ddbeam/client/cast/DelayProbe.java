@@ -21,13 +21,15 @@ final class DelayProbe {
     private final ArrayDeque<long[]> outstanding = new ArrayDeque<>();
     /** answered at, round trip */
     private final ArrayDeque<long[]> samples = new ArrayDeque<>();
-    private long nextId, lastSentNs, lastRttNs;
+    private long nextId, lastSentNs = System.nanoTime() - INTERVAL_NS, lastRttNs;
     private boolean answered;
     private volatile long extraMs;
 
     /** Client thread, every tick: sends the next probe, works out the extra delay. */
     void tick() {
         long now = System.nanoTime();
+        while (!samples.isEmpty() && now - samples.peek()[0] > WINDOW_NS) samples.poll();
+        while (!outstanding.isEmpty() && now - outstanding.peek()[1] > WINDOW_NS) outstanding.poll();
         if (now - lastSentNs >= INTERVAL_NS && outstanding.size() < MAX_OUTSTANDING && BeamClientNet.canSend(BeamPayloads.PROBE)) {
             long id = nextId++;
             outstanding.add(new long[]{id, now});
@@ -40,14 +42,13 @@ final class DelayProbe {
         }
         long base = Long.MAX_VALUE;
         for (long[] s : samples) base = Math.min(base, s[1]);
-        long now2 = System.nanoTime();
-        long waiting = outstanding.isEmpty() ? 0 : now2 - outstanding.peek()[1];
+        long waiting = outstanding.isEmpty() ? 0 : now - outstanding.peek()[1];
         extraMs = Math.max(0, (Math.max(lastRttNs, waiting) - base) / 1_000_000);
     }
 
     /** Client thread: the server sent a probe back. */
     void answer(byte[] data) {
-        if (data.length != 8) return;
+        if (data == null || data.length != 8) return;
         long id = ByteBuffer.wrap(data).getLong(), now = System.nanoTime();
         while (!outstanding.isEmpty() && outstanding.peek()[0] <= id) {
             long[] probe = outstanding.poll();

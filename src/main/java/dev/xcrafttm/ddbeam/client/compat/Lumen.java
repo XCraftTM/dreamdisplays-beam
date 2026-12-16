@@ -27,7 +27,7 @@ public final class Lumen {
                 submit = lookup.findStatic(api, "submit", MethodType.methodType(void.class, UUID.class, ByteBuffer.class, int.class, int.class));
                 end = lookup.findStatic(api, "end", MethodType.methodType(void.class, UUID.class));
                 DdBeam.LOGGER.info("Dream Displays Lumen: casts light the room too");
-            } catch (ReflectiveOperationException e) {
+            } catch (ReflectiveOperationException | LinkageError e) {
                 DdBeam.LOGGER.info("This Dream Displays Lumen is too old to light casts (it needs LumenFrames)");
             }
         }

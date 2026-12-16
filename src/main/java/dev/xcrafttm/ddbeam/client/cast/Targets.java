@@ -55,7 +55,14 @@ public final class Targets {
     }
 
     public static Target byId(UUID id) {
-        for (Target target : all()) if (target.id().equals(id)) return target;
+        if (id == null) return null;
+        try {
+            for (Display display : DreamDisplays.getDisplays()) {
+                if (id.equals(display.getId().getUuid())) return of(display);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // Dream Displays not ready (no world yet)
+        }
         return null;
     }
 

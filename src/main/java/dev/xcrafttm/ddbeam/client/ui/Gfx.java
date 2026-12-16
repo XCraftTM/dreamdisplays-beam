@@ -266,15 +266,20 @@ public final class Gfx {
 
     /** Clips to a rectangle in the current (virtual) coordinates. */
     public void scissor(int x0, int y0, int x1, int y1) {
+        int rx1 = Math.max(x0, x1), ry1 = Math.max(y0, y1);
         //#if MC >= 1.21.11
         // the scissor follows the pose here
-        g.enableScissor(x0, y0, x1, y1);
+        g.enableScissor(x0, y0, rx1, ry1);
         //#elif MC >= 1.20
-        g.enableScissor(Math.round(x0 / k), Math.round(y0 / k), Math.round(x1 / k), Math.round(y1 / k));
+        g.enableScissor(Math.round(x0 / k), Math.round(y0 / k), Math.round(rx1 / k), Math.round(ry1 / k));
         //#else
         var window = Minecraft.getInstance().getWindow();
         double s = window.getGuiScale() / k;
-        RenderSystem.enableScissor((int) (x0 * s), (int) (window.getHeight() - y1 * s), (int) ((x1 - x0) * s), (int) ((y1 - y0) * s));
+        int sx = Math.max(0, (int) (x0 * s));
+        int sy = Math.max(0, (int) (window.getHeight() - ry1 * s));
+        int sw = Math.max(0, (int) ((rx1 - x0) * s));
+        int sh = Math.max(0, (int) ((ry1 - y0) * s));
+        RenderSystem.enableScissor(sx, sy, sw, sh);
         //#endif
     }
 

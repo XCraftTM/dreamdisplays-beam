@@ -1,16 +1,22 @@
 package dev.xcrafttm.ddbeam.client;
 
-import dev.xcrafttm.ddbeam.Texts;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
+import dev.xcrafttm.ddbeam.DdBeam;
+import dev.xcrafttm.ddbeam.Texts;
+import dev.xcrafttm.ddbeam.client.capture.CameraModes;
 import dev.xcrafttm.ddbeam.client.capture.CaptureSource;
+import dev.xcrafttm.ddbeam.client.capture.Ffmpeg;
+import dev.xcrafttm.ddbeam.client.capture.FfmpegCapture;
 import dev.xcrafttm.ddbeam.client.capture.Sources;
+import dev.xcrafttm.ddbeam.client.capture.VideoEncoder;
+import dev.xcrafttm.ddbeam.client.capture.WaylandPortal;
 import dev.xcrafttm.ddbeam.client.cast.CastFeed;
-import dev.xcrafttm.ddbeam.client.cast.ClientLink;
 import dev.xcrafttm.ddbeam.client.cast.Casts;
+import dev.xcrafttm.ddbeam.client.cast.ClientLink;
 import dev.xcrafttm.ddbeam.client.cast.LocalCast;
 import dev.xcrafttm.ddbeam.client.cast.Targets;
 import dev.xcrafttm.ddbeam.client.ui.BeamScreen;
@@ -23,6 +29,7 @@ import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.command.v1.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v1.FabricClientCommandSource;
 //#endif
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 //#if MC >= 26.1
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -77,6 +84,8 @@ public final class DdBeamClient implements ClientModInitializer {
         receive(BeamPayloads.CODECS, data -> Casts.onCodecs(BeamPayloads.Codecs.decode(data)));
         receive(BeamPayloads.PORT, data -> ClientLink.onPort(BeamPayloads.Port.decode(data)));
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(Casts::clear));
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> Casts.clear());
+        Runtime.getRuntime().addShutdownHook(new Thread(FfmpegCapture::killAllActive, "ddbeam-shutdown"));
 
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             Runnable task = nextTick;
@@ -99,7 +108,8 @@ public final class DdBeamClient implements ClientModInitializer {
         BeamClientNet.receive(channel, data -> {
             try {
                 handler.accept(data);
-            } catch (IllegalArgumentException ignored) {
+            } catch (IllegalArgumentException e) {
+                DdBeam.LOGGER.debug("Ignored malformed {} packet: {}", channel, e.toString());
             }
         });
     }
@@ -125,6 +135,7 @@ public final class DdBeamClient implements ClientModInitializer {
         if (source == null) return feedback(ctx, Texts.tr("ddbeam.error.no_source"));
         Targets.Target target = Targets.lookedAt(64);
         if (target == null) return feedback(ctx, Texts.tr("ddbeam.error.no_display"));
+        if (source.portal()) WaylandPortal.forget(source.kind());
         BeamConfig config = BeamConfig.get();
         boolean audio = source.kind() == CaptureSource.Kind.CAMERA ? !"none".equalsIgnoreCase(Sources.microphoneChoice(source)) : config.systemAudio;
         Casts.start(target, new LocalCast.Settings(source, config.maxWidth, config.maxHeight, config.fps,
@@ -165,12 +176,17 @@ public final class DdBeamClient implements ClientModInitializer {
                                 startOn(ctx, pick(Sources.cameras(), IntegerArgumentType.getInteger(ctx, "number"))))))
                         .then(literal("window").then(argument("number", IntegerArgumentType.integer(1)).executes(ctx ->
                                 startOn(ctx, pick(Sources.windows(), IntegerArgumentType.getInteger(ctx, "number"))))))
-                        .then(literal("title").then(argument("title", StringArgumentType.greedyString()).executes(ctx ->
-                                startOn(ctx, CaptureSource.window(StringArgumentType.getString(ctx, "title"))))))
+                        .then(literal("title").then(argument("title", StringArgumentType.greedyString()).executes(ctx -> {
+                            if (!Sources.os().equals("windows")) return feedback(ctx, Texts.tr("ddbeam.error.no_source"));
+                            return startOn(ctx, CaptureSource.window(StringArgumentType.getString(ctx, "title")));
+                        })))
                         .then(literal("test").requires(source -> CaptureSource.testOffered())
                                 .executes(ctx -> startOn(ctx, CaptureSource.test()))))
                 .then(literal("reload").executes(ctx -> {
                     BeamConfig.load();
+                    Ffmpeg.reset();
+                    VideoEncoder.reset();
+                    CameraModes.reset();
                     Sources.refresh();
                     return feedback(ctx, Texts.tr("ddbeam.command.reloaded"));
                 }))

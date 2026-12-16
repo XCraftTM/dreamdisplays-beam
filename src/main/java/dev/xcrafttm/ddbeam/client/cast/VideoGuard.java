@@ -15,20 +15,27 @@ import java.util.UUID;
 final class VideoGuard {
     final UUID display;
     /** Whether this guard paused a playing video. */
-    final boolean pausedVideo;
-    private String url;
+    boolean pausedVideo;
+    private String url = "";
+    /** True once the display has been observed on this client and its initial video state recorded. */
+    private boolean attached;
     /** The video is not running (any more): from now on, one that starts ends the cast. */
     private boolean quiet;
 
     VideoGuard(UUID display) {
         this.display = display;
         Display d = find(display);
-        url = d == null ? "" : urlOf(d);
+        if (d != null) attach(d);
+    }
+
+    private void attach(Display d) {
+        attached = true;
+        url = urlOf(d);
         boolean paused = false;
-        if (d != null && running(d)) {
+        if (running(d)) {
             try {
                 paused = d.pause().isOk();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | LinkageError e) {
                 DdBeam.LOGGER.warn("Could not pause the video of display {}: {}", display, e.toString());
             }
             if (!paused) DdBeam.LOGGER.info("Dream Displays did not pause the video of display {}: it plays under the cast", display);
@@ -42,6 +49,10 @@ final class VideoGuard {
     boolean videoStarted() {
         Display d = find(display);
         if (d == null) return false;
+        if (!attached) {
+            attach(d);
+            return false;
+        }
         String now = urlOf(d);
         if (!now.equals(url)) {
             url = now;
@@ -74,7 +85,7 @@ final class VideoGuard {
             for (Display d : DreamDisplays.getDisplays()) {
                 if (d.getId().getUuid().equals(id)) return d;
             }
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError e) {
             DdBeam.LOGGER.debug("Dream Displays' displays are not available: {}", e.toString());
         }
         return null;

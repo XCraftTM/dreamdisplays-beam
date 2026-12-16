@@ -37,10 +37,11 @@ import java.util.regex.Pattern;
  * </ul>
  */
 public final class Sources {
-    private static final Pattern DSHOW_DEVICE = Pattern.compile("\"([^\"]+)\"\\s+\\((video|audio)\\)");
-    private static final Pattern AVF_DEVICE = Pattern.compile("\\[(\\d+)]\\s+(.+)$");
-    /** {@code ffmpeg -sources pulse}: "* name [description]" or "  name [description]". */
-    private static final Pattern PULSE_SOURCE = Pattern.compile("^\\s*\\*?\\s*(\\S+)\\s+\\[(.+)]\\s*$");
+    private static final Pattern DSHOW_DEVICE = Pattern.compile("\"([^\"]+)\"\\s+\\((video|audio|audio,\\s*video)\\)");
+    private static final Pattern AVF_DEVICE = Pattern.compile("\\[AVFoundation[^]]*]\\s+\\[(\\d+)]\\s+(.+)$");
+    /** {@code ffmpeg -sources pulse}: "* name [description]" (optionally followed by " (audio)"). */
+    private static final Pattern PULSE_SOURCE = Pattern.compile("^\\s*\\*?\\s*(\\S+)\\s+\\[(.+)](?:\\s+\\([^)]+\\))?\\s*$");
+    private static final java.util.concurrent.atomic.AtomicLong REFRESH_GEN = new java.util.concurrent.atomic.AtomicLong();
 
     /** An audio input: what FFmpeg opens it by, and the name people know it by. */
     public record AudioDevice(String id, String name) {
@@ -63,8 +64,9 @@ public final class Sources {
      * XWayland windows), so there is one source whose screen the desktop's picker chooses.
      */
     public static boolean wayland() {
+        String wd = System.getenv("WAYLAND_DISPLAY");
         return os().equals("linux") && ("wayland".equalsIgnoreCase(System.getenv("XDG_SESSION_TYPE"))
-                || System.getenv("WAYLAND_DISPLAY") != null);
+                || (wd != null && !wd.isBlank()));
     }
 
     /** The monitors. Call on the render thread (SDL, or GLFW before 26.3). */
@@ -142,16 +144,25 @@ public final class Sources {
      * ("Game Capture 4K60 Pro MK.2 Audio", "Mikrofon (USB Camera)"), PulseAudio and AVFoundation the same way.
      */
     public static AudioDevice audioOf(CaptureSource camera) {
-        String cam = camera.label().getString().toLowerCase(Locale.ROOT);
-        String name = camera.name().toLowerCase(Locale.ROOT);
+        String cam = camera.label().getString().toLowerCase(Locale.ROOT).trim();
+        String name = camera.name().toLowerCase(Locale.ROOT).trim();
         if (os().equals("linux")) name = cam;
+        if (name.length() < 3) return null;
+        AudioDevice best = null;
+        int bestLen = -1;
         for (AudioDevice device : audioDevices) {
-            String n = device.name().toLowerCase(Locale.ROOT);
-            // monitors of outputs are not microphones
-            if (device.id().endsWith(".monitor")) continue;
-            if (!name.isBlank() && (n.contains(name) || name.contains(n))) return device;
+            String n = device.name().toLowerCase(Locale.ROOT).trim();
+            if (device.id().endsWith(".monitor") || n.length() < 3) continue;
+            if (n.equals(name)) return device;
+            if (n.contains(name) || name.contains(n)) {
+                int score = Math.min(n.length(), name.length());
+                if (score > bestLen) {
+                    bestLen = score;
+                    best = device;
+                }
+            }
         }
-        return null;
+        return best;
     }
 
     /** The inputs a camera's sound can come from: all but PulseAudio's monitors of outputs. */
@@ -193,18 +204,22 @@ public final class Sources {
 
     /** Asks FFmpeg (and on Linux sysfs) for the cameras, audio inputs and macOS screens, in the background. */
     public static CompletableFuture<List<CaptureSource>> refresh() {
+        long gen = REFRESH_GEN.incrementAndGet();
         return CompletableFuture.supplyAsync(() -> {
             List<CaptureSource> found = new ArrayList<>();
             List<AudioDevice> audio = new ArrayList<>();
+            boolean ok = false;
             try {
                 switch (os()) {
                     case "windows" -> {
                         String out = Ffmpeg.run(List.of("-list_devices", "true", "-f", "dshow", "-i", "dummy"), 8000);
                         Matcher m = DSHOW_DEVICE.matcher(out);
                         while (m.find()) {
-                            if (m.group(2).equals("video")) found.add(new CaptureSource(CaptureSource.Kind.CAMERA, found.size(), m.group(1), 0, 0, 0, 0));
-                            else audio.add(new AudioDevice(m.group(1), m.group(1)));
+                            String kind = m.group(2);
+                            if (kind.contains("video")) found.add(new CaptureSource(CaptureSource.Kind.CAMERA, found.size(), m.group(1), 0, 0, 0, 0));
+                            if (kind.contains("audio")) audio.add(new AudioDevice(m.group(1), m.group(1)));
                         }
+                        ok = true;
                     }
                     case "mac" -> {
                         String out = Ffmpeg.run(List.of("-f", "avfoundation", "-list_devices", "true", "-i", ""), 8000);
@@ -221,10 +236,14 @@ public final class Sources {
                             } else if (name.startsWith("Capture screen")) {
                                 screens.add(new CaptureSource(CaptureSource.Kind.MONITOR, screens.size(), index, 0, 0, 0, 0));
                             } else {
-                                found.add(new CaptureSource(CaptureSource.Kind.CAMERA, Integer.parseInt(index), name, 0, 0, 0, 0));
+                                try {
+                                    found.add(new CaptureSource(CaptureSource.Kind.CAMERA, Integer.parseInt(index), name, 0, 0, 0, 0));
+                                } catch (NumberFormatException ignored) {
+                                }
                             }
                         }
-                        macScreens = screens;
+                        if (gen == REFRESH_GEN.get()) macScreens = screens;
+                        ok = true;
                     }
                     default -> {
                         found.addAll(v4l2Cameras());
@@ -233,14 +252,19 @@ public final class Sources {
                             Matcher m = PULSE_SOURCE.matcher(line);
                             if (m.find()) audio.add(new AudioDevice(m.group(1), m.group(2).trim()));
                         }
+                        ok = true;
                     }
                 }
             } catch (Exception e) {
                 DdBeam.LOGGER.warn("Could not list the cameras: {}", e.toString());
             }
-            audioDevices = audio;
-            cameras = found;
-            return found;
+            if (ok && gen == REFRESH_GEN.get()) {
+                audioDevices = audio;
+                cameras = found;
+            } else if (cameras == null) {
+                cameras = List.of();
+            }
+            return cameras;
         });
     }
 

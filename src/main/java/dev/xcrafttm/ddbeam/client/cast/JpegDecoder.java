@@ -6,6 +6,7 @@ import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Decodes JPEG frames to RGBA with stb_image (bundled with the game). Thread safe. */
 final class JpegDecoder {
@@ -15,13 +16,39 @@ final class JpegDecoder {
     private JpegDecoder() {
     }
 
-    /** A decoded RGBA frame in native memory; {@link #free()} it once uploaded. */
-    record Decoded(ByteBuffer pixels, int width, int height, boolean fromStb) {
+    /** A decoded RGBA frame in native memory; {@link #free()} it once uploaded (idempotent). */
+    static final class Decoded {
+        private final ByteBuffer pixels;
+        private final int width;
+        private final int height;
+        private final boolean fromStb;
+        private final AtomicBoolean freed = new AtomicBoolean();
+
         Decoded(ByteBuffer pixels, int width, int height) {
             this(pixels, width, height, true);
         }
 
+        Decoded(ByteBuffer pixels, int width, int height, boolean fromStb) {
+            this.pixels = pixels;
+            this.width = width;
+            this.height = height;
+            this.fromStb = fromStb;
+        }
+
+        ByteBuffer pixels() {
+            return pixels;
+        }
+
+        int width() {
+            return width;
+        }
+
+        int height() {
+            return height;
+        }
+
         void free() {
+            if (!freed.compareAndSet(false, true) || pixels == null) return;
             if (fromStb) STBImage.stbi_image_free(pixels);
             else MemoryUtil.memFree(pixels);
         }
@@ -29,6 +56,7 @@ final class JpegDecoder {
 
     /** Null when the data is no picture or too large. */
     static Decoded decode(byte[] jpeg) {
+        if (jpeg == null || jpeg.length == 0) return null;
         ByteBuffer data = MemoryUtil.memAlloc(jpeg.length);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             data.put(jpeg).flip();

@@ -4,46 +4,49 @@ import dev.xcrafttm.ddbeam.DdBeam;
 import dev.xcrafttm.ddbeam.client.BeamConfig;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
  * One FFmpeg process that captures a source and writes it as a stream of JPEG frames ({@code mpjpeg}: every frame
  * comes with its length, so frames are cut exactly). The frames go to {@code onFrame} on the reader thread.
- * <p>
- * When the cast is shared, the same process also encodes the picture as H.264 in MPEG-TS for the other players
- * (same size and frame rate) and sends it to a local socket; its data goes to {@code onStream}. MPEG-TS lets a
- * player start decoding anywhere, at the next key frame.
  */
 public final class FfmpegCapture implements AutoCloseable {
+    /** Tracks every live capture subprocess so the JVM shutdown hook never leaves orphaned ffmpeg/helper processes. */
+    private static final Set<Process> ACTIVE_PROCESSES = ConcurrentHashMap.newKeySet();
+
     private final CaptureSource source;
     private final int width, height, fps;
     private final Consumer<byte[]> onFrame;
     private final Consumer<byte[]> onStream;
     private final Consumer<String> onEnd;
+    private final Object lock = new Object();
     private volatile boolean streaming;
-    private volatile java.net.ServerSocket streamSocket;
+    private ServerSocket streamSocket;
     private final ArrayDeque<String> lastLines = new ArrayDeque<>();
-    private volatile Process process;
+    private Process process;
     private volatile boolean closed;
     private volatile long frames;
     private volatile int exitCode = -1;
 
-    /**
-     * @param width  picture size the frames get (the display's shape)
-     * @param onEnd  called once if FFmpeg ends by itself, with its last error output
-     */
     public FfmpegCapture(CaptureSource source, int width, int height, int fps, Consumer<byte[]> onFrame, Consumer<String> onEnd) {
         this(source, width, height, fps, onFrame, null, onEnd);
     }
 
-    /** @param onStream gets the H.264 stream for the other players; null: no stream */
     public FfmpegCapture(CaptureSource source, int width, int height, int fps, Consumer<byte[]> onFrame,
                          Consumer<byte[]> onStream, Consumer<String> onEnd) {
         this.source = source;
@@ -55,7 +58,27 @@ public final class FfmpegCapture implements AutoCloseable {
         this.onEnd = onEnd;
     }
 
-    /** True once FFmpeg encodes the H.264 stream for the other players (else they get the JPEG frames). */
+    /** Called from the JVM shutdown hook: forcefully kills any remaining capture processes and their descendants. */
+    public static void killAllActive() {
+        for (Process p : ACTIVE_PROCESSES) {
+            destroyTree(p, true);
+        }
+        ACTIVE_PROCESSES.clear();
+    }
+
+    public static void destroyTree(Process p, boolean force) {
+        if (p == null) return;
+        try {
+            p.descendants().forEach(h -> {
+                if (force) h.destroyForcibly();
+                else h.destroy();
+            });
+        } catch (RuntimeException ignored) {
+        }
+        if (force) p.destroyForcibly();
+        else p.destroy();
+    }
+
     public boolean streaming() {
         return streaming;
     }
@@ -64,7 +87,6 @@ public final class FfmpegCapture implements AutoCloseable {
         return frames;
     }
 
-    /** The exit code once FFmpeg (or the Wayland helper) ended by itself, else -1. */
     public int exitCode() {
         return exitCode;
     }
@@ -75,12 +97,10 @@ public final class FfmpegCapture implements AutoCloseable {
 
     private volatile String codec = VideoEncoder.H264, encoderInUse;
 
-    /** The codec to stream in ({@link VideoEncoder#H264} or {@link VideoEncoder#HEVC}); before {@link #start}. */
     public void useCodec(String codec) {
         this.codec = codec;
     }
 
-    /** The encoder for the chosen codec, H.264's when that codec has none here. */
     private String streamEncoder() {
         String encoder = VideoEncoder.get(codec);
         if (encoder == null && !codec.equals(VideoEncoder.H264)) encoder = VideoEncoder.get(VideoEncoder.H264);
@@ -88,20 +108,19 @@ public final class FfmpegCapture implements AutoCloseable {
         return encoder;
     }
 
-    /** The codec of the stream for the other players ("" before it started or without one). */
     public String streamCodec() {
         String encoder = encoderInUse;
         return encoder == null ? "" : VideoEncoder.codecOf(encoder);
     }
 
-    /** The scale filter for the configured fit, ending in the pixel format the JPEG encoder takes. */
     private String filter() {
         return scaleFilter() + ",format=yuvj420p";
     }
 
     private String scaleFilter() {
         String size = width + ":" + height;
-        String scale = switch (BeamConfig.get().fit.toLowerCase(Locale.ROOT)) {
+        String fit = BeamConfig.get().fit;
+        String scale = switch ((fit == null ? "fit" : fit).toLowerCase(Locale.ROOT)) {
             case "stretch" -> "scale=" + size;
             case "fill" -> "scale=" + size + ":force_original_aspect_ratio=increase,crop=" + size;
             default -> "scale=" + size + ":force_original_aspect_ratio=decrease,pad=" + size + ":(ow-iw)/2:(oh-ih)/2:black";
@@ -111,17 +130,25 @@ public final class FfmpegCapture implements AutoCloseable {
 
     /** Starts FFmpeg and its reader threads; blocks while FFmpeg is located (do not call it on the render thread). */
     public void start() throws IOException {
+        if (closed) return;
         int quality = Math.max(2, Math.min(31, BeamConfig.get().quality));
         List<String> command = new ArrayList<>();
-        java.nio.file.Path helper = source.portal() ? WaylandPortal.helper() : null;
+        java.nio.file.Path helper = null;
+        if (source.portal()) {
+            try {
+                helper = WaylandPortal.helper();
+            } catch (IOException e) {
+                DdBeam.LOGGER.warn("Native Wayland helper unavailable ({}); falling back to Python helper", e.toString());
+            }
+        }
+        ServerSocket pendingSocket = null;
+        int acceptMs = 15_000;
         if (source.portal() && helper == null) {
-            // Wayland on a processor without the native helper: the Python one (multipart JPEG, no stream)
             command.addAll(List.of("python3", WaylandPortal.script().toString(), Integer.toString(width), Integer.toString(height),
                     Integer.toString(fps), Integer.toString(Math.max(30, 100 - quality * 3)), BeamConfig.get().showCursor ? "1" : "0",
                     source.kind() == CaptureSource.Kind.WINDOW ? "2" : "1", WaylandPortal.tokenFile(source.kind()).toString()));
         } else {
             if (helper != null) {
-                // Wayland: the native helper gets the screen from the portal and PipeWire and feeds FFmpeg's stdin
                 command.addAll(List.of(helper.toString(), Integer.toString(fps), BeamConfig.get().showCursor ? "1" : "0",
                         source.kind() == CaptureSource.Kind.WINDOW ? "2" : "1", WaylandPortal.tokenFile(source.kind()).toString(), "--"));
             }
@@ -132,52 +159,70 @@ public final class FfmpegCapture implements AutoCloseable {
             if (encoder != null) command.addAll(VideoEncoder.deviceArgs(encoder));
             command.addAll(source.inputArgs(fps));
             if (encoder != null) {
-                // one capture, two outputs: JPEG frames for this display, H.264 for the other players
-                java.net.ServerSocket socket = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
-                streamSocket = socket;
+                // Explicitly bind IPv4 127.0.0.1 so IPv6-preferring JVMs match FFmpeg's tcp://127.0.0.1
+                pendingSocket = new ServerSocket(0, 1, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+                synchronized (lock) {
+                    if (closed) {
+                        closeQuietly(pendingSocket);
+                        return;
+                    }
+                    streamSocket = pendingSocket;
+                }
                 int kbps = VideoEncoder.bitrateKbps(width, height, fps);
                 command.addAll(List.of("-an", "-filter_complex", "[0:v]" + scaleFilter()
                                 + ",split=2[a][b];[a]format=yuvj420p[local];[b]format=" + VideoEncoder.inputFormat(encoder) + "[net]",
                         "-map", "[local]", "-c:v", "mjpeg", "-q:v", Integer.toString(quality), "-f", "mpjpeg", "pipe:1",
                         "-map", "[net]"));
                 command.addAll(VideoEncoder.options(encoder, kbps, fps));
-                // fixed packet ids: the server finds frames and key frames by them (TsUnits)
                 command.addAll(List.of("-f", "mpegts", "-mpegts_start_pid", "256", "-mpegts_pmt_start_pid", "4096",
                         "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1",
-                        "tcp://127.0.0.1:" + socket.getLocalPort()));
+                        "tcp://127.0.0.1:" + pendingSocket.getLocalPort()));
                 streaming = true;
-                // on Wayland FFmpeg only starts once the picker is answered
-                int acceptMs = helper != null ? 600_000 : 15_000;
-                Thread stream = new Thread(() -> readStream(socket, acceptMs), "ddbeam-ffmpeg-stream");
-                stream.setDaemon(true);
-                stream.start();
+                acceptMs = helper != null ? 600_000 : 15_000;
             } else {
                 command.addAll(List.of("-an", "-vf", filter(), "-c:v", "mjpeg",
                         "-q:v", Integer.toString(quality), "-f", "mpjpeg", "pipe:1"));
             }
         }
         DdBeam.LOGGER.info("Capturing {}: {}", source.kind(), String.join(" ", command));
-        Process started = new ProcessBuilder(command).start();
-        if (closed) {
-            started.destroyForcibly();
-            return;
+        Process started;
+        try {
+            started = new ProcessBuilder(command).start();
+        } catch (IOException e) {
+            close();
+            throw e;
         }
-        process = started;
+        synchronized (lock) {
+            if (closed) {
+                destroyTree(started, true);
+                closeQuietly(streamSocket);
+                streamSocket = null;
+                return;
+            }
+            process = started;
+            ACTIVE_PROCESSES.add(started);
+        }
+        if (pendingSocket != null) {
+            ServerSocket sock = pendingSocket;
+            int timeout = acceptMs;
+            Thread stream = new Thread(() -> readStream(sock, timeout), "ddbeam-ffmpeg-stream");
+            stream.setDaemon(true);
+            stream.start();
+        }
         Thread errors = new Thread(() -> readErrors(started), "ddbeam-ffmpeg-log");
         errors.setDaemon(true);
         errors.start();
-        Thread frames = new Thread(() -> readFrames(started), "ddbeam-ffmpeg-frames");
-        frames.setDaemon(true);
-        frames.start();
+        Thread framesThread = new Thread(() -> readFrames(started), "ddbeam-ffmpeg-frames");
+        framesThread.setDaemon(true);
+        framesThread.start();
     }
 
-    /** The H.264 stream: handed on in pieces as FFmpeg writes them (a piece ends where FFmpeg pauses). */
-    private void readStream(java.net.ServerSocket socket, int acceptMs) {
+    private void readStream(ServerSocket socket, int acceptMs) {
         try (socket) {
             socket.setSoTimeout(acceptMs);
-            try (java.net.Socket client = socket.accept(); InputStream in = client.getInputStream()) {
+            try (Socket client = socket.accept(); InputStream in = client.getInputStream()) {
                 byte[] buf = new byte[64 * 1024];
-                java.io.ByteArrayOutputStream pending = new java.io.ByteArrayOutputStream(128 * 1024);
+                ByteArrayOutputStream pending = new ByteArrayOutputStream(128 * 1024);
                 int n;
                 while (!closed && (n = in.read(buf)) != -1) {
                     pending.write(buf, 0, n);
@@ -193,25 +238,30 @@ public final class FfmpegCapture implements AutoCloseable {
     }
 
     private void readErrors(Process p) {
-        try (InputStream in = p.getErrorStream()) {
+        try (InputStreamReader in = new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8)) {
             StringBuilder line = new StringBuilder();
             int c;
             while ((c = in.read()) != -1) {
-                if (c != '\n') {
+                if (c == '\n' || c == '\r') {
+                    flushErrorLine(line);
+                } else if (line.length() < 1024) {
                     line.append((char) c);
-                    continue;
                 }
-                String text = line.toString().trim();
-                line.setLength(0);
-                if (text.isEmpty()) continue;
-                synchronized (lastLines) {
-                    lastLines.addLast(text);
-                    if (lastLines.size() > 6) lastLines.removeFirst();
-                }
-                DdBeam.LOGGER.warn("FFmpeg: {}", text);
             }
+            flushErrorLine(line);
         } catch (IOException ignored) {
         }
+    }
+
+    private void flushErrorLine(StringBuilder line) {
+        String text = line.toString().trim();
+        line.setLength(0);
+        if (text.isEmpty()) return;
+        synchronized (lastLines) {
+            lastLines.addLast(text);
+            if (lastLines.size() > 6) lastLines.removeFirst();
+        }
+        DdBeam.LOGGER.warn("FFmpeg: {}", text);
     }
 
     private void readFrames(Process p) {
@@ -226,10 +276,11 @@ public final class FfmpegCapture implements AutoCloseable {
             }
         } catch (IOException | RuntimeException e) {
             if (!closed) DdBeam.LOGGER.warn("Reading the capture failed: {}", e.toString());
+        } finally {
+            ACTIVE_PROCESSES.remove(p);
         }
         if (!closed) {
             try {
-                // let the error reader catch FFmpeg's last words
                 p.waitFor(2, TimeUnit.SECONDS);
                 Thread.sleep(100);
             } catch (InterruptedException ignored) {
@@ -243,7 +294,6 @@ public final class FfmpegCapture implements AutoCloseable {
         }
     }
 
-    /** Skips to the next part of the multipart stream and returns its Content-length, -1 at the end. */
     private static int readHeader(InputStream in) throws IOException {
         int length = -1;
         boolean inHeaders = false;
@@ -279,26 +329,38 @@ public final class FfmpegCapture implements AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
-        java.net.ServerSocket socket = streamSocket;
+        ServerSocket socket;
+        Process p;
+        synchronized (lock) {
+            closed = true;
+            socket = streamSocket;
+            streamSocket = null;
+            p = process;
+            process = null;
+        }
+        closeQuietly(socket);
+        if (p == null) return;
+        destroyTree(p, false);
+        Thread killer = new Thread(() -> {
+            try {
+                if (!p.waitFor(1500, TimeUnit.MILLISECONDS)) destroyTree(p, true);
+            } catch (InterruptedException ignored) {
+                destroyTree(p, true);
+            } finally {
+                ACTIVE_PROCESSES.remove(p);
+            }
+        }, "ddbeam-ffmpeg-stop");
+        killer.setDaemon(true);
+        killer.start();
+    }
+
+    private static void closeQuietly(ServerSocket socket) {
         if (socket != null) {
             try {
                 socket.close();
             } catch (IOException ignored) {
             }
         }
-        Process p = process;
-        if (p == null) return;
-        p.destroy();
-        Thread killer = new Thread(() -> {
-            try {
-                if (!p.waitFor(1500, TimeUnit.MILLISECONDS)) p.destroyForcibly();
-            } catch (InterruptedException ignored) {
-                p.destroyForcibly();
-            }
-        }, "ddbeam-ffmpeg-stop");
-        killer.setDaemon(true);
-        killer.start();
     }
 
     @Override

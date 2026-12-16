@@ -20,7 +20,13 @@ public final class Adpcm {
     public static byte[] encode(short[] pcm) {
         int n = pcm.length & ~1;
         byte[] out = new byte[4 + n / 2];
-        int predictor = n > 0 ? pcm[0] : 0, index = 0;
+        int predictor = n > 0 ? pcm[0] : 0;
+        // Pick an initial step matching the packet's opening slope so 40 ms boundaries do not slope-overload on loud audio
+        int index = 0;
+        if (n > 1) {
+            int initDiff = Math.abs(pcm[1] - pcm[0]);
+            while (index < 88 && STEP[index] < initDiff) index++;
+        }
         out[0] = (byte) predictor;
         out[1] = (byte) (predictor >> 8);
         out[2] = (byte) index;
@@ -49,7 +55,7 @@ public final class Adpcm {
 
     /** Null for a malformed packet. */
     public static short[] decode(byte[] data) {
-        if (data.length < 4) return null;
+        if (data == null || data.length < 4) return null;
         int predictor = (short) ((data[0] & 0xFF) | (data[1] << 8));
         int index = data[2] & 0xFF;
         if (index > 88) return null;

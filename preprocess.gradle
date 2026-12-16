@@ -95,13 +95,13 @@ static String ppProcess(String text, String mc, String loader, String name) {
             stack[-1] = [parent, taken || cond]
             active = cond
             out << '\n'
-        } else if (t == '//#else') {
+        } else if (t == '//#else' || t.startsWith('//#else ') || t.startsWith('//#else/')) {
             if (stack.isEmpty()) throw new GradleException("$name:${n + 1}: #else without #if")
             def (parent, taken) = stack[-1]
             active = parent && !taken
             stack[-1] = [parent, true]
             out << '\n'
-        } else if (t == '//#endif') {
+        } else if (t == '//#endif' || t.startsWith('//#endif ') || t.startsWith('//#endif/')) {
             if (stack.isEmpty()) throw new GradleException("$name:${n + 1}: #endif without #if")
             active = stack.remove(stack.size() - 1)[0]
             out << '\n'
@@ -157,7 +157,7 @@ ext.preprocessSources = { List<Object> dirs, List<String> includes, List<String>
         inputs.property('loader', loader)
         inputs.property('includes', includes.join(','))
         inputs.property('excludes', excludes.join(','))
-        inputs.property('renames', project.ext.has('ppClassRenames') ? (project.ext.ppClassRenames as Map).size() : 0)
+        inputs.property('renames', project.ext.has('ppClassRenames') ? (project.ext.ppClassRenames as Map).sort().toString() : '')
         dirs.each { d -> inputs.dir(d).optional() }
         outputs.dir(outDir)
         doLast {
@@ -170,7 +170,7 @@ ext.preprocessSources = { List<Object> dirs, List<String> includes, List<String>
                     def target = new File(outDir, f.relativePath.pathString)
                     target.parentFile.mkdirs()
                     def renames = project.ext.has('ppClassRenames') ? project.ext.ppClassRenames as Map : null
-                    target.text = ppRename(ppProcess(f.file.getText('UTF-8'), mc, loader, f.relativePath.pathString), renames)
+                    target.setText(ppRename(ppProcess(f.file.getText('UTF-8'), mc, loader, f.relativePath.pathString), renames), 'UTF-8')
                 }
             }
         }

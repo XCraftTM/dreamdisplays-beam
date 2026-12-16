@@ -1,7 +1,8 @@
 package dev.xcrafttm.ddbeam.client.cast;
 
-import dev.xcrafttm.ddbeam.Texts;
 import dev.xcrafttm.ddbeam.DdBeam;
+import dev.xcrafttm.ddbeam.Texts;
+import dev.xcrafttm.ddbeam.client.BeamClientNet;
 import dev.xcrafttm.ddbeam.client.BeamConfig;
 import dev.xcrafttm.ddbeam.client.audio.Adpcm;
 import dev.xcrafttm.ddbeam.client.audio.AudioCapture;
@@ -11,16 +12,19 @@ import dev.xcrafttm.ddbeam.client.audio.WasapiLoopback;
 import dev.xcrafttm.ddbeam.client.capture.CaptureSource;
 import dev.xcrafttm.ddbeam.client.capture.FfmpegCapture;
 import dev.xcrafttm.ddbeam.client.capture.Sources;
+import dev.xcrafttm.ddbeam.client.capture.VideoEncoder;
 import dev.xcrafttm.ddbeam.client.capture.WaylandPortal;
 import dev.xcrafttm.ddbeam.net.BeamPayloads;
 import dev.xcrafttm.ddbeam.net.Congestion;
 import dev.xcrafttm.ddbeam.net.StreamLink;
 import dev.xcrafttm.ddbeam.net.TsUnits;
-import dev.xcrafttm.ddbeam.client.BeamClientNet;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
 import java.util.UUID;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * This player's cast: one source captured onto one display, shown here right away and streamed to the server
@@ -65,18 +69,20 @@ public final class LocalCast {
     private int audioFill;
     private volatile boolean ended;
     private volatile boolean serverShares;
-    private int seq, audioSeq;
-    private long lastSentNs;
+    private volatile String requestedCodec = "";
+    private final AtomicInteger seq = new AtomicInteger();
+    private int audioSeq;
+    private volatile long lastSentNs;
     private volatile byte[] lastJpeg;
     private volatile String audioKind = "";
     private volatile long streamBytes;
     private final TsUnits.Splitter splitter = new TsUnits.Splitter();
     private final TsUnits.Gate gate = new TsUnits.Gate();
     /** Video handed to the client thread that is not on the connection yet. */
-    private final java.util.concurrent.atomic.AtomicLong queued = new java.util.concurrent.atomic.AtomicLong();
+    private final AtomicLong queued = new AtomicLong();
     /** Pieces waiting for the pacer, and their bytes. */
-    private final java.util.concurrent.LinkedBlockingQueue<byte[]> outbox = new java.util.concurrent.LinkedBlockingQueue<>();
-    private final java.util.concurrent.atomic.AtomicLong outboxBytes = new java.util.concurrent.atomic.AtomicLong();
+    private final LinkedBlockingQueue<byte[]> outbox = new LinkedBlockingQueue<>();
+    private final AtomicLong outboxBytes = new AtomicLong();
     private Thread pacer;
     private volatile long skippedUnits;
     final DelayProbe probe = new DelayProbe();
@@ -100,8 +106,16 @@ public final class LocalCast {
     void start() {
         Thread starter = new Thread(() -> {
             try {
-                capture.useCodec(codec());
+                if (ended) return;
+                String chosen = codec();
+                requestedCodec = chosen;
+                if (ended) return;
+                capture.useCodec(chosen);
                 capture.start();
+                if (ended) {
+                    capture.close();
+                    return;
+                }
                 if (settings.audio()) startAudio();
             } catch (Exception e) {
                 DdBeam.LOGGER.warn("Could not start the cast: {}", e.toString());
@@ -111,7 +125,7 @@ public final class LocalCast {
         starter.setDaemon(true);
         starter.start();
         Minecraft.getInstance().execute(() -> {
-            if (BeamClientNet.canSend(BeamPayloads.START) && settings.share()) {
+            if (Casts.local() == this && !ended && BeamClientNet.canSend(BeamPayloads.START) && settings.share()) {
                 BeamClientNet.send(BeamPayloads.START, new BeamPayloads.Start(display, width, height).encode());
             }
         });
@@ -123,13 +137,18 @@ public final class LocalCast {
      */
     private String codec() {
         if (!"h264".equalsIgnoreCase(BeamConfig.get().streamCodec) && (Casts.codecs() & BeamPayloads.HEVC) != 0
-                && dev.xcrafttm.ddbeam.client.capture.VideoEncoder.get(dev.xcrafttm.ddbeam.client.capture.VideoEncoder.HEVC) != null) {
-            return dev.xcrafttm.ddbeam.client.capture.VideoEncoder.HEVC;
+                && VideoEncoder.get(VideoEncoder.HEVC) != null) {
+            return VideoEncoder.HEVC;
         }
-        return dev.xcrafttm.ddbeam.client.capture.VideoEncoder.H264;
+        return VideoEncoder.H264;
+    }
+
+    boolean isHevc() {
+        return VideoEncoder.HEVC.equals(requestedCodec) || VideoEncoder.HEVC.equals(capture.streamCodec());
     }
 
     private void startAudio() throws Exception {
+        if (ended) return;
         BeamConfig config = BeamConfig.get();
         String os = Sources.os();
         switch (source.kind()) {
@@ -156,6 +175,7 @@ public final class LocalCast {
             case CAMERA -> {
                 if ("none".equalsIgnoreCase(Sources.microphoneChoice(source))) return;
                 if (Sources.cameras() == null) Sources.refresh().join();
+                if (ended) return;
                 Sources.AudioDevice device = Sources.microphoneOf(source);
                 if (device == null) {
                     DdBeam.LOGGER.info("No audio input found for camera {}", source.title());
@@ -181,7 +201,9 @@ public final class LocalCast {
     }
 
     private void onAudioError(String error) {
-        Minecraft.getInstance().execute(() -> Casts.message(Texts.tr("ddbeam.error.audio", error)));
+        Minecraft.getInstance().execute(() -> {
+            if (Casts.local() == this && !ended) Casts.message(Texts.tr("ddbeam.error.audio", error));
+        });
     }
 
     /** Capture thread: collects 40 ms packets, plays them here (cameras) and streams them. */
@@ -201,7 +223,7 @@ public final class LocalCast {
                 byte[] data = Adpcm.encode(packet);
                 int s = audioSeq++;
                 Minecraft.getInstance().execute(() -> {
-                    if (Casts.local() == this && BeamClientNet.canSend(BeamPayloads.AUDIO)) {
+                    if (Casts.local() == this && !ended && BeamClientNet.canSend(BeamPayloads.AUDIO)) {
                         BeamClientNet.send(BeamPayloads.AUDIO, new BeamPayloads.Audio(display, NOBODY, s, data).encode());
                     }
                 });
@@ -209,9 +231,9 @@ public final class LocalCast {
         }
     }
 
-    /** Stream thread: the video for the other players, sent a frame at a time as it comes. */
+    /** Stream thread: always feeds the TS splitter from byte 0 so TS packet alignment is never lost before serverShares. */
     private void onStream(byte[] data) {
-        if (ended || !serverShares) return;
+        if (ended) return;
         splitter.feed(data, this::sendUnit);
     }
 
@@ -221,7 +243,13 @@ public final class LocalCast {
      * key frame that finds the way clear: the others see the last whole picture a little longer instead of a broken one.
      */
     private void sendUnit(TsUnits.Unit unit) {
-        long waiting = outboxBytes.get(), late = probe.extraMs();
+        if (ended || !serverShares) {
+            gate.drop();
+            return;
+        }
+        long waiting = outboxBytes.get();
+        boolean viaLink = ClientLink.current() != null;
+        long late = viaLink ? 0 : probe.extraMs();
         boolean congested = waiting > OUTBOX_LIMIT || late > BEHIND_MS;
         boolean roomForKey = waiting == 0 && late < CAUGHT_UP_MS;
         // -Dddbeam.noStreamGate=true: everything goes out as it comes (for comparison)
@@ -242,7 +270,7 @@ public final class LocalCast {
     }
 
     private synchronized void startPacer() {
-        if (pacer != null) return;
+        if (pacer != null || ended) return;
         pacer = new Thread(this::pace, "ddbeam-stream-pacer");
         pacer.setDaemon(true);
         pacer.start();
@@ -254,15 +282,21 @@ public final class LocalCast {
             while (!ended) {
                 byte[] piece = outbox.take();
                 if (piece == END) return;
-                StreamLink link = ClientLink.current();
+                StreamLink link;
                 while (!NO_GATE && !ended) {
-                    long onConnection = link != null ? link.queued()
-                            : queued.get() + Congestion.pending(Minecraft.getInstance().getConnection());
-                    if (onConnection < PACE_LIMIT && probe.extraMs() < PACE_LATE_MS) break;
+                    link = ClientLink.current();
+                    if (link != null) {
+                        if (link.queued() < PACE_LIMIT) break;
+                    } else {
+                        long onConnection = queued.get() + Congestion.pending(Minecraft.getInstance().getConnection());
+                        if (onConnection < PACE_LIMIT && probe.extraMs() < PACE_LATE_MS) break;
+                    }
                     Thread.sleep(2);
                 }
                 outboxBytes.addAndGet(-piece.length);
-                int s = seq++;
+                if (ended) return;
+                int s = seq.getAndIncrement();
+                link = ClientLink.current();
                 // over the stream connection when there is one, next to the game's
                 if (link != null && Casts.local() == this
                         && link.send(StreamLink.STREAM, new BeamPayloads.Stream(display, NOBODY, s, width, height, piece).encode())) {
@@ -271,7 +305,7 @@ public final class LocalCast {
                 queued.addAndGet(piece.length);
                 Minecraft.getInstance().execute(() -> {
                     queued.addAndGet(-piece.length);
-                    if (Casts.local() == this && BeamClientNet.canSend(BeamPayloads.STREAM)) {
+                    if (Casts.local() == this && !ended && BeamClientNet.canSend(BeamPayloads.STREAM)) {
                         BeamClientNet.send(BeamPayloads.STREAM, new BeamPayloads.Stream(display, NOBODY, s, width, height, piece).encode());
                     }
                 });
@@ -310,10 +344,10 @@ public final class LocalCast {
     }
 
     private void send(byte[] jpeg) {
-        int s = seq++;
+        int s = seq.getAndIncrement();
         int parts = (jpeg.length + BeamPayloads.MAX_PART - 1) / BeamPayloads.MAX_PART;
         Minecraft.getInstance().execute(() -> {
-            if (Casts.local() != this || !BeamClientNet.canSend(BeamPayloads.FRAME)) return;
+            if (Casts.local() != this || ended || !BeamClientNet.canSend(BeamPayloads.FRAME)) return;
             for (int i = 0; i < parts; i++) {
                 byte[] part = java.util.Arrays.copyOfRange(jpeg, i * BeamPayloads.MAX_PART, Math.min(jpeg.length, (i + 1) * BeamPayloads.MAX_PART));
                 BeamClientNet.send(BeamPayloads.FRAME, new BeamPayloads.Frame(display, NOBODY, s, i, parts, part).encode());
@@ -323,7 +357,7 @@ public final class LocalCast {
 
     /** Client tick: a picture that stands still (Wayland sends no frames then) is resent once a second. */
     void tick() {
-        if (serverShares && capture.streaming()) probe.tick();
+        if (serverShares && capture.streaming() && ClientLink.current() == null) probe.tick();
         byte[] last = lastJpeg;
         long now = System.nanoTime();
         if (serverShares && !capture.streaming() && last != null && now - lastSentNs > 1_000_000_000L) {
@@ -346,7 +380,7 @@ public final class LocalCast {
         Minecraft.getInstance().execute(() -> {
             if (Casts.local() != this) return;
             Casts.message(why);
-            Casts.stop();
+            Casts.stopSilent(this);
         });
     }
 
@@ -369,7 +403,7 @@ public final class LocalCast {
         return capture.frames();
     }
 
-    /** How the others get it: "h264" (video stream), "jpeg" (frames) or "" (not shared). */
+    /** How the others get it: "h264" / "hevc" (video stream), "jpeg" (frames) or "" (not shared). */
     public String streamKind() {
         return !serverShares ? "" : capture.streaming() ? capture.streamCodec() : "jpeg";
     }
@@ -381,6 +415,8 @@ public final class LocalCast {
     /** Client thread. */
     void stop() {
         ended = true;
+        outbox.clear();
+        outboxBytes.set(0);
         outbox.add(END);
         capture.close();
         AudioCapture a = audio;

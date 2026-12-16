@@ -18,12 +18,12 @@ public final class TsUnits {
     private TsUnits() {
     }
 
-    static int pid(byte[] d, int p) {
+    public static int pid(byte[] d, int p) {
         return ((d[p + 1] & 0x1F) << 8) | (d[p + 2] & 0xFF);
     }
 
     /** Whether the TS packet at [p] starts a payload (a table or a frame). */
-    static boolean unitStart(byte[] d, int p) {
+    public static boolean unitStart(byte[] d, int p) {
         return (d[p + 1] & 0x40) != 0;
     }
 
@@ -31,18 +31,31 @@ public final class TsUnits {
     public static boolean startsUnit(byte[] piece) {
         if (piece.length < TS || piece[0] != 0x47) return false;
         int pid = pid(piece, 0);
-        return pid == 0 || pid == VIDEO_PID && unitStart(piece, 0);
+        return pid == 0 || (pid == VIDEO_PID && unitStart(piece, 0));
     }
 
-    /** Whether the TS packets of [piece] hold a sequence parameter set: H.264 NAL type 7, or HEVC's VPS or SPS. */
+    /**
+     * Whether the TS packets of [piece] hold a sequence parameter set: H.264 NAL type 7, or HEVC's VPS or SPS.
+     * Carries the last 4 payload bytes across consecutive video TS packets so start codes split across a 188-byte
+     * boundary are still detected.
+     */
     public static boolean holdsKey(byte[] piece) {
+        int b0 = -1, b1 = -1, b2 = -1, b3 = -1;
         for (int p = 0; p + TS <= piece.length; p += TS) {
             if (piece[p] != 0x47 || pid(piece, p) != VIDEO_PID) continue;
             int afc = (piece[p + 3] >> 4) & 0x3;
-            if (afc == 2) continue;
+            // afc == 0 (reserved) and afc == 2 (adaptation only) carry no payload
+            if ((afc & 1) == 0) continue;
             int payload = p + 4 + (afc == 3 ? 1 + (piece[p + 4] & 0xFF) : 0);
-            for (int i = payload; i + 4 < p + TS; i++) {
-                if (piece[i] == 0 && piece[i + 1] == 0 && piece[i + 2] == 1 && isKeyNal(piece[i + 3] & 0xFF, piece[i + 4] & 0xFF)) return true;
+            int end = p + TS;
+            if (payload >= end) continue;
+            for (int i = payload; i < end; i++) {
+                int b4 = piece[i] & 0xFF;
+                if (b0 == 0 && b1 == 0 && b2 == 1 && isKeyNal(b3, b4)) return true;
+                b0 = b1;
+                b1 = b2;
+                b2 = b3;
+                b3 = b4;
             }
         }
         return false;
@@ -64,22 +77,53 @@ public final class TsUnits {
 
     /**
      * Cuts the byte stream from FFmpeg into units. A unit is handed on once the next one begins (a frame later), so
-     * it is whole when it is sent.
+     * it is whole when it is sent. Synchronizes reliably on consecutive 0x47 sync bytes at stride 188 and re-syncs
+     * automatically if stream alignment is ever lost.
      */
     public static final class Splitter {
+        private static final int SYNC_NEEDED = 3;
+        private final ByteArrayOutputStream syncBuf = new ByteArrayOutputStream(TS * (SYNC_NEEDED + 1));
         private final byte[] partial = new byte[TS];
         private int partialLength = -1;
         private final ByteArrayOutputStream unit = new ByteArrayOutputStream(64 * 1024);
         private boolean unitHasVideo;
 
         public void feed(byte[] data, Consumer<Unit> out) {
+            if (data == null || data.length == 0) return;
             int i = 0;
-            // find the packet grid once (the stream starts on it, so this is for safety)
             if (partialLength < 0) {
-                while (i < data.length && data[i] != 0x47) i++;
+                syncBuf.write(data, 0, data.length);
+                byte[] buf = syncBuf.toByteArray();
+                int offset = findSync(buf);
+                if (offset < 0) {
+                    // keep only the tail needed for a 3-packet sync window
+                    int keep = Math.min(buf.length, TS * SYNC_NEEDED);
+                    syncBuf.reset();
+                    syncBuf.write(buf, buf.length - keep, keep);
+                    return;
+                }
+                syncBuf.reset();
                 partialLength = 0;
+                consumeAligned(buf, offset, out);
+                return;
             }
+            consumeAligned(data, i, out);
+        }
+
+        private void consumeAligned(byte[] data, int start, Consumer<Unit> out) {
+            int i = start;
             while (i < data.length) {
+                if (partialLength == 0 && data[i] != 0x47) {
+                    // lost sync mid-stream: drop incomplete unit and re-acquire 3-packet sync
+                    unit.reset();
+                    unitHasVideo = false;
+                    partialLength = -1;
+                    syncBuf.reset();
+                    byte[] rest = new byte[data.length - i];
+                    System.arraycopy(data, i, rest, 0, rest.length);
+                    feed(rest, out);
+                    return;
+                }
                 int take = Math.min(TS - partialLength, data.length - i);
                 System.arraycopy(data, i, partial, partialLength, take);
                 partialLength += take;
@@ -90,12 +134,21 @@ public final class TsUnits {
             }
         }
 
+        private static int findSync(byte[] buf) {
+            // require 3 consecutive 0x47 bytes at stride 188 so payload 0x47 bytes never cause false sync
+            int limit = buf.length - TS * (SYNC_NEEDED - 1);
+            for (int i = 0; i < limit; i++) {
+                if (buf[i] == 0x47 && buf[i + TS] == 0x47 && buf[i + TS * 2] == 0x47) return i;
+            }
+            return -1;
+        }
+
         private void packet(byte[] p, Consumer<Unit> out) {
             if (p[0] != 0x47) return;
             int pid = pid(p, 0);
             boolean video = pid == VIDEO_PID;
             // a PAT, or a frame after the current unit already has one, begins the next unit
-            if ((pid == 0 || video && unitStart(p, 0) && unitHasVideo) && unit.size() > 0) flush(out);
+            if ((pid == 0 || (video && unitStart(p, 0) && unitHasVideo)) && unit.size() > 0) flush(out);
             unit.write(p, 0, TS);
             if (video) unitHasVideo = true;
         }
@@ -110,18 +163,35 @@ public final class TsUnits {
         }
     }
 
-    /** One connection's gate: whole units only; after a dropped unit nothing until a key frame with room for it. */
+    /**
+     * One connection's gate: whole units only; starts dropping until a valid key frame arrives (preventing non-TS
+     * traffic from bypassing congestion/budget limits), and enforces an immediate hard drop if mid-unit limits fail.
+     */
     public static final class Gate {
-        /** Set by the stream's thread and, when a connection breaks, by another one. */
-        private volatile boolean dropping;
+        private boolean dropping;
         private long dropped;
 
+        public Gate() {
+            this(true);
+        }
+
+        public Gate(boolean startDropping) {
+            this.dropping = startDropping;
+        }
+
+        public synchronized boolean pass(boolean unitStart, boolean key, boolean congested, boolean roomForKey) {
+            return pass(unitStart, key, congested, roomForKey, false);
+        }
+
         /**
-         * Whether a piece goes out. [unitStart] and [key] describe the piece (see {@link #startsUnit}, {@link #holdsKey}),
-         * [congested] whether the connection is too far behind now, [roomForKey] whether a key frame fits.
+         * Whether a piece goes out. If [hardExceeded] is true, drops immediately even mid-unit so oversized or forged
+         * non-TS packets can never bypass budget or queue ceilings.
          */
-        public boolean pass(boolean unitStart, boolean key, boolean congested, boolean roomForKey) {
-            if (unitStart) {
+        public synchronized boolean pass(boolean unitStart, boolean key, boolean congested, boolean roomForKey,
+                                         boolean hardExceeded) {
+            if (hardExceeded) {
+                dropping = true;
+            } else if (unitStart) {
                 if (dropping) {
                     if (key && roomForKey) dropping = false;
                 } else if (congested) {
@@ -133,11 +203,11 @@ public final class TsUnits {
         }
 
         /** What came before was lost on the way: nothing until the next key frame. */
-        public void drop() {
+        public synchronized void drop() {
             dropping = true;
         }
 
-        public long dropped() {
+        public synchronized long dropped() {
             return dropped;
         }
     }

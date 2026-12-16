@@ -3,18 +3,20 @@ package dev.xcrafttm.ddbeam.server;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import dev.xcrafttm.ddbeam.DdBeam;
+import dev.xcrafttm.ddbeam.net.RelayEngine;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 
 /** Server side settings, {@code config/ddbeam-server.json}. */
 public final class ServerConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static ServerConfig instance = new ServerConfig();
+    private static volatile ServerConfig instance = new ServerConfig();
 
     /** Relay casts to other players at all. */
     public boolean relay = true;
@@ -41,27 +43,56 @@ public final class ServerConfig {
         return instance;
     }
 
+    public RelayEngine.Settings toSettings() {
+        return RelayEngine.Settings.sanitize(relay, whoCanCast, viewDistance, maxKilobytesPerSecond, maxFps, streamPort, streamHost);
+    }
+
     private static Path path() {
         return FabricLoader.getInstance().getConfigDir().resolve("ddbeam-server.json");
     }
 
     public static void load() {
         Path path = path();
-        if (Files.exists(path)) {
+        boolean fileExists = Files.exists(path);
+        boolean parseFailed = false;
+        ServerConfig loaded = null;
+        if (fileExists) {
             try (Reader reader = Files.newBufferedReader(path)) {
-                ServerConfig read = GSON.fromJson(reader, ServerConfig.class);
-                if (read != null) instance = read;
+                loaded = GSON.fromJson(reader, ServerConfig.class);
             } catch (IOException | RuntimeException e) {
-                DdBeam.LOGGER.warn("Could not read {}, using the defaults: {}", path, e.toString());
+                parseFailed = true;
+                DdBeam.LOGGER.warn("Could not read {}, keeping file untouched and using defaults: {}", path, e.toString());
             }
         }
-        // write it back, so new settings show up in old files
+        if (loaded == null) loaded = new ServerConfig();
+        loaded.sanitize();
+        instance = loaded;
+        if (!parseFailed && !fileExists) save(path, loaded);
+    }
+
+    private void sanitize() {
+        RelayEngine.Settings s = toSettings();
+        relay = s.relay();
+        whoCanCast = s.whoCanCast();
+        viewDistance = s.viewDistance();
+        maxKilobytesPerSecond = s.maxKilobytesPerSecond();
+        maxFps = s.maxFps();
+        streamPort = s.streamPort();
+        streamHost = s.streamHost();
+    }
+
+    private static void save(Path path, ServerConfig cfg) {
         try {
-            Files.createDirectories(path.getParent());
-            try (Writer writer = Files.newBufferedWriter(path)) {
-                GSON.toJson(instance, writer);
+            Path dir = path.getParent();
+            Files.createDirectories(dir);
+            Path tmp = dir.resolve(path.getFileName() + ".tmp");
+            Files.writeString(tmp, GSON.toJson(cfg));
+            try {
+                Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             DdBeam.LOGGER.warn("Could not write {}: {}", path, e.toString());
         }
     }

@@ -1,12 +1,13 @@
 package dev.xcrafttm.ddbeam.client.cast;
 
+import dev.xcrafttm.ddbeam.DdBeam;
 import dev.xcrafttm.ddbeam.Texts;
 import dev.xcrafttm.ddbeam.client.BeamClientNet;
-import dev.xcrafttm.ddbeam.client.capture.Ffmpeg;
-import dev.xcrafttm.ddbeam.DdBeam;
 import dev.xcrafttm.ddbeam.client.BeamConfig;
 import dev.xcrafttm.ddbeam.client.audio.Adpcm;
 import dev.xcrafttm.ddbeam.client.audio.AudioPlayer;
+import dev.xcrafttm.ddbeam.client.capture.Ffmpeg;
+import dev.xcrafttm.ddbeam.client.ui.Thumbnails;
 import dev.xcrafttm.ddbeam.net.BeamPayloads;
 import net.minecraft.client.Minecraft;
 //#if MC >= 1.21.11
@@ -32,6 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class Casts {
     /** A cast from another player is over when nothing came for this long (out of range, caster gone). */
     private static final long REMOTE_TIMEOUT_NS = 4_000_000_000L;
+    /** Minimum interval between respawning a crashed StreamDecoder for the same display. */
+    private static final long DECODER_RESPAWN_COOLDOWN_NS = 2_000_000_000L;
 
     private static final Map<UUID, CastFeed> FEEDS = new ConcurrentHashMap<>();
     private static final Map<UUID, AudioPlayer> REMOTE_AUDIO = new HashMap<>();
@@ -72,7 +75,7 @@ public final class Casts {
     // ---- this player's cast (client thread) ----
 
     public static void start(Targets.Target target, LocalCast.Settings settings) {
-        stop();
+        stopSilent(local);
         CastFeed old = FEEDS.remove(target.id());
         if (old != null) old.close();
         AudioPlayer oldAudio = REMOTE_AUDIO.remove(target.id());
@@ -87,6 +90,14 @@ public final class Casts {
 
     public static void stop() {
         stop(Texts.tr("ddbeam.cast.stopped"));
+    }
+
+    static void stopSilent(LocalCast expected) {
+        LocalCast cast = local;
+        if (cast == null || (expected != null && cast != expected)) return;
+        local = null;
+        FEEDS.remove(cast.display, cast.feed);
+        cast.stop();
     }
 
     private static void stop(Component why) {
@@ -109,14 +120,20 @@ public final class Casts {
         CastFeed feed = FEEDS.get(frame.display());
         if (feed == null || feed.caster == null || !feed.caster.equals(frame.caster())) {
             if (feed != null) feed.close();
+            AudioPlayer oldAudio = REMOTE_AUDIO.remove(frame.display());
+            if (oldAudio != null) oldAudio.close();
             feed = new CastFeed(frame.display(), frame.caster());
             FEEDS.put(frame.display(), feed);
+        } else if (feed.decoder != null) {
+            // Caster switched from H.264/HEVC stream to JPEG frames
+            feed.decoder.close();
+            feed.decoder = null;
         }
         byte[] jpeg = feed.parts.add(frame.seq(), frame.part(), frame.parts(), frame.data());
         if (jpeg != null) feed.submit(jpeg);
     }
 
-    /** A piece of another player's H.264 cast: decoded at the cast's own size and frame rate. */
+    /** A piece of another player's H.264/HEVC cast: decoded at the cast's own size and frame rate. */
     public static void onStream(BeamPayloads.Stream piece) {
         if (!BeamConfig.get().showOtherCasts) return;
         LocalCast cast = local;
@@ -127,15 +144,23 @@ public final class Casts {
         CastFeed feed = FEEDS.get(piece.display());
         if (feed == null || feed.caster == null || !feed.caster.equals(piece.caster())) {
             if (feed != null) feed.close();
+            AudioPlayer oldAudio = REMOTE_AUDIO.remove(piece.display());
+            if (oldAudio != null) oldAudio.close();
             feed = new CastFeed(piece.display(), piece.caster());
             FEEDS.put(piece.display(), feed);
         }
         StreamDecoder decoder = feed.decoder;
         if (decoder == null || decoder.dead() || decoder.width != w || decoder.height != h) {
-            // the first piece, a new cast size or a decoder that gave up: a new decoder (it waits for the next key frame)
+            long now = System.nanoTime();
+            boolean crashed = decoder != null && decoder.dead() && decoder.width == w && decoder.height == h;
+            if (crashed && now - feed.lastDecoderSpawnNs < DECODER_RESPAWN_COOLDOWN_NS) {
+                feed.touch();
+                return;
+            }
             if (decoder != null) decoder.close();
             decoder = new StreamDecoder(feed, w, h);
             feed.decoder = decoder;
+            feed.lastDecoderSpawnNs = now;
         }
         feed.touch();
         decoder.write(piece.data());
@@ -145,8 +170,9 @@ public final class Casts {
         if (!BeamConfig.get().showOtherCasts) return;
         LocalCast cast = local;
         if (cast != null && cast.display.equals(packet.display())) return;
+        if (packet.caster().equals(HIDDEN.get(packet.display()))) return;
         CastFeed feed = FEEDS.get(packet.display());
-        if (feed == null || feed.caster == null) return;
+        if (feed == null || feed.caster == null || !feed.caster.equals(packet.caster())) return;
         short[] pcm = Adpcm.decode(packet.data());
         if (pcm != null) REMOTE_AUDIO.computeIfAbsent(packet.display(), id -> new AudioPlayer()).push(pcm);
     }
@@ -173,7 +199,7 @@ public final class Casts {
     public static void onCodecs(BeamPayloads.Codecs message) {
         codecs = message.codecs() | BeamPayloads.H264;
         LocalCast cast = local;
-        if (cast != null && cast.streamKind().equals("hevc") && (codecs & BeamPayloads.HEVC) == 0) {
+        if (cast != null && cast.settings.share() && cast.isHevc() && (codecs & BeamPayloads.HEVC) == 0) {
             DdBeam.LOGGER.info("Not everyone here can decode HEVC: the cast goes on in H.264");
             message(Texts.tr("ddbeam.cast.codec_h264"));
             start(cast.target, cast.settings);
@@ -308,6 +334,7 @@ public final class Casts {
         REMOTE_AUDIO.clear();
         GUARDS.clear();
         HIDDEN.clear();
+        Thumbnails.clear();
         codecs = BeamPayloads.H264;
         helloSent = false;
         ClientLink.close();

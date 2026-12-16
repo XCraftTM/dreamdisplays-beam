@@ -8,15 +8,19 @@ import java.util.UUID;
  * it ({@link Stop}); the server passes it on to the players near the display and tells everyone when a cast ends.
  * <p>
  * Each packet goes on its own channel ({@code ddbeam:<name>}) as plain bytes in the {@link Wire} format, so it is the
- * same on every Minecraft version and a Paper plugin can relay it too. Every packet stays below Minecraft's size
- * limits (about 32 KB to the server). Data from the server carries the caster right after the display, in place of
- * the zero UUID the caster sends.
+ * same on every Minecraft version and in the Paper plugin. Every packet stays below Minecraft's size limits (about
+ * 32 KB to the server). Data from the server carries the caster right after the display, in place of the zero UUID
+ * the caster sends.
  */
 public final class BeamPayloads {
     /** Largest piece of data in one packet. */
     public static final int MAX_PART = 30_000;
     /** Largest JPEG frame (sent in parts). */
     public static final int MAX_FRAME_BYTES = 1 << 20;
+    /** Maximum number of JPEG frame parts accepted. */
+    public static final int MAX_PARTS = MAX_FRAME_BYTES / MAX_PART + 2;
+    /** Valid cast picture dimensions. */
+    public static final int MIN_DIM = 16, MAX_DIM = 3840;
 
     public static final String START = "start", STOP = "stop", FRAME = "frame", STREAM = "stream", AUDIO = "audio", NOTICE = "notice";
     /** A caster's delay probe (8 bytes), which the server sends straight back: see DelayProbe. */
@@ -36,6 +40,19 @@ public final class BeamPayloads {
     private BeamPayloads() {
     }
 
+    /** Hard byte cap for raw packets on [channel] before decoding. */
+    public static int maxPacketBytes(String channel) {
+        return switch (channel) {
+            case PROBE -> 8;
+            case STOP -> 16;
+            case HELLO, CODECS -> 16;
+            case START -> 32;
+            case NOTICE, PORT -> 512;
+            case AUDIO -> Audio.MAX_BYTES + 64;
+            default -> MAX_PART + 64;
+        };
+    }
+
     /** Caster to server: "I am casting onto this display now", with the picture size. */
     public record Start(UUID display, int width, int height) {
         public byte[] encode() {
@@ -44,11 +61,12 @@ public final class BeamPayloads {
 
         public static Start decode(byte[] data) {
             Wire.Reader r = new Wire.Reader(data);
-            return new Start(r.uuid(), r.varInt(), r.varInt());
+            Start p = new Start(r.uuid(), r.varInt(), r.varInt());
+            r.expectEnd();
+            return p;
         }
     }
 
-    /** Both ways: a cast ends (caster to server, server to the players that may have seen it). */
     /** To the server, once: the client's protocol version and the codecs it can decode (bits). */
     public record Hello(int protocol, int decoders) {
         public byte[] encode() {
@@ -57,7 +75,9 @@ public final class BeamPayloads {
 
         public static Hello decode(byte[] data) {
             Wire.Reader r = new Wire.Reader(data);
-            return new Hello(r.varInt(), r.varInt());
+            Hello p = new Hello(r.varInt(), r.varInt());
+            r.expectEnd();
+            return p;
         }
     }
 
@@ -71,7 +91,10 @@ public final class BeamPayloads {
         }
 
         public static Codecs decode(byte[] data) {
-            return new Codecs(new Wire.Reader(data).varInt());
+            Wire.Reader r = new Wire.Reader(data);
+            Codecs p = new Codecs(r.varInt());
+            r.expectEnd();
+            return p;
         }
     }
 
@@ -83,17 +106,23 @@ public final class BeamPayloads {
 
         public static Port decode(byte[] data) {
             Wire.Reader r = new Wire.Reader(data);
-            return new Port(r.varInt(), r.bytes(64), r.string(255));
+            Port p = new Port(r.varInt(), r.bytes(64), r.string(255));
+            r.expectEnd();
+            return p;
         }
     }
 
+    /** Both ways: a cast ends (caster to server, server to the players that may have seen it). */
     public record Stop(UUID display) {
         public byte[] encode() {
             return new Wire.Writer().uuid(display).done();
         }
 
         public static Stop decode(byte[] data) {
-            return new Stop(new Wire.Reader(data).uuid());
+            Wire.Reader r = new Wire.Reader(data);
+            Stop p = new Stop(r.uuid());
+            r.expectEnd();
+            return p;
         }
     }
 
@@ -108,12 +137,14 @@ public final class BeamPayloads {
 
         public static Frame decode(byte[] bytes) {
             Wire.Reader r = new Wire.Reader(bytes);
-            return new Frame(r.uuid(), r.uuid(), r.varInt(), r.varInt(), r.varInt(), r.bytes(MAX_PART));
+            Frame p = new Frame(r.uuid(), r.uuid(), r.varInt(), r.varInt(), r.varInt(), r.bytes(MAX_PART));
+            r.expectEnd();
+            return p;
         }
     }
 
     /**
-     * Both ways: a piece of a cast's H.264 video (MPEG-TS) at the cast's own size and frame rate. Pieces come in
+     * Both ways: a piece of a cast's H.264/HEVC video (MPEG-TS) at the cast's own size and frame rate. Pieces come in
      * order; a player can start anywhere, the decoder waits for the next key frame.
      */
     public record Stream(UUID display, UUID caster, int seq, int width, int height, byte[] data) {
@@ -123,13 +154,15 @@ public final class BeamPayloads {
 
         public static Stream decode(byte[] bytes) {
             Wire.Reader r = new Wire.Reader(bytes);
-            return new Stream(r.uuid(), r.uuid(), r.varInt(), r.varInt(), r.varInt(), r.bytes(MAX_PART));
+            Stream p = new Stream(r.uuid(), r.uuid(), r.varInt(), r.varInt(), r.varInt(), r.bytes(MAX_PART));
+            r.expectEnd();
+            return p;
         }
     }
 
-    /** Both ways: one packet of a cast's audio, IMA ADPCM, 48 kHz mono (about 40 ms). */
+    /** Both ways: one packet of a cast's audio, IMA ADPCM, 48 kHz mono (about 40 ms ≈ 964 bytes). */
     public record Audio(UUID display, UUID caster, int seq, byte[] data) {
-        public static final int MAX_BYTES = 16 * 1024;
+        public static final int MAX_BYTES = 4096;
 
         public byte[] encode() {
             return new Wire.Writer().uuid(display).uuid(caster).varInt(seq).bytes(data).done();
@@ -137,7 +170,9 @@ public final class BeamPayloads {
 
         public static Audio decode(byte[] bytes) {
             Wire.Reader r = new Wire.Reader(bytes);
-            return new Audio(r.uuid(), r.uuid(), r.varInt(), r.bytes(MAX_BYTES));
+            Audio p = new Audio(r.uuid(), r.uuid(), r.varInt(), r.bytes(MAX_BYTES));
+            r.expectEnd();
+            return p;
         }
     }
 
@@ -149,7 +184,9 @@ public final class BeamPayloads {
 
         public static Notice decode(byte[] bytes) {
             Wire.Reader r = new Wire.Reader(bytes);
-            return new Notice(r.uuid(), r.string(256));
+            Notice p = new Notice(r.uuid(), r.string(256));
+            r.expectEnd();
+            return p;
         }
     }
 }

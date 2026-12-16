@@ -35,7 +35,7 @@ public record CaptureSource(Kind kind, int index, String name, int x, int y, int
     }
 
     public boolean portal() {
-        return (kind == Kind.MONITOR || kind == Kind.WINDOW) && "portal".equals(name) && Sources.os().equals("linux");
+        return (kind == Kind.MONITOR || kind == Kind.WINDOW) && "portal".equals(name) && handle == 0 && Sources.wayland();
     }
 
     /** Same source, for picking it again from a fresh list. */
@@ -71,7 +71,7 @@ public record CaptureSource(Kind kind, int index, String name, int x, int y, int
             case MONITOR -> portal() ? Texts.tr("ddbeam.source.portal.monitor") : width > 0 ? Texts.tr("ddbeam.source.monitor", index + 1, width, height)
                     : Texts.tr("ddbeam.source.monitor.plain", index + 1);
             case CAMERA -> Texts.lit(title);
-            case WINDOW -> portal() ? Texts.tr("ddbeam.source.portal.window") : Texts.lit(name);
+            case WINDOW -> portal() ? Texts.tr("ddbeam.source.portal.window") : Texts.lit(title.isEmpty() ? name : title);
             case TEST -> Texts.tr("ddbeam.source.test");
         };
     }
@@ -108,7 +108,8 @@ public record CaptureSource(Kind kind, int index, String name, int x, int y, int
                     args.addAll(List.of("-f", "avfoundation", "-framerate", rate, "-capture_cursor", config.showCursor ? "1" : "0",
                             "-i", name + ":none"));
                 } else {
-                    String display = System.getenv().getOrDefault("DISPLAY", ":0");
+                    String display = System.getenv("DISPLAY");
+                    if (display == null || display.isBlank()) display = ":0";
                     args.addAll(List.of("-f", "x11grab", "-framerate", rate, "-draw_mouse", config.showCursor ? "1" : "0",
                             "-video_size", width + "x" + height, "-i", display + "+" + x + "," + y));
                 }
@@ -121,10 +122,9 @@ public record CaptureSource(Kind kind, int index, String name, int x, int y, int
                     args.addAll(List.of("-f", "dshow", "-rtbufsize", "64M"));
                     args.addAll(mode);
                     args.addAll(size);
-                    args.addAll(List.of("-i", "video=" + name));
+                    args.addAll(List.of("-i", "video=" + Ffmpeg.dshowEscape(name)));
                 } else if (mac) {
                     args.addAll(List.of("-f", "avfoundation"));
-                    if (mode.isEmpty()) args.addAll(List.of("-framerate", "30"));
                     args.addAll(mode);
                     args.addAll(size);
                     args.addAll(List.of("-i", index + ":none"));

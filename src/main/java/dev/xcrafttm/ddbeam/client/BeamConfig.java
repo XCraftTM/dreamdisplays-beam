@@ -7,14 +7,18 @@ import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Client settings, {@code config/ddbeam.json}. */
 public final class BeamConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static BeamConfig instance = new BeamConfig();
+    private static volatile BeamConfig instance = new BeamConfig();
 
     /** FFmpeg to use; empty: the one Dream Displays downloaded, else the one on the PATH. */
     public String ffmpegPath = "";
@@ -46,7 +50,7 @@ public final class BeamConfig {
     /** Camera picture size to ask for, e.g. "1280x720"; empty: the camera's default. */
     public String cameraSize = "";
     /** The mode picked in the cast dialog per camera (by device name), see CameraModes; none: the camera's default. */
-    public java.util.Map<String, String> cameraModes = new java.util.HashMap<>();
+    public Map<String, String> cameraModes = new ConcurrentHashMap<>();
 
     /**
      * Stream what the computer plays along with a screen or window cast (you do not hear it twice: only the
@@ -59,7 +63,7 @@ public final class BeamConfig {
     /** A camera's audio: "auto" (the input named like the camera), "none", or an input's name. */
     public String cameraAudio = "auto";
     /** The audio input picked in the cast dialog per camera (by device name), like {@link #cameraAudio}; none: that. */
-    public java.util.Map<String, String> cameraMicrophones = new java.util.HashMap<>();
+    public Map<String, String> cameraMicrophones = new ConcurrentHashMap<>();
     /** Volume of cast audio (yours and other players'). */
     public float volume = 1.0f;
     /** Cast audio fades out over this many blocks from the display. */
@@ -73,28 +77,72 @@ public final class BeamConfig {
         return FabricLoader.getInstance().getConfigDir().resolve("ddbeam.json");
     }
 
-    public static void load() {
+    public static synchronized void load() {
         Path path = path();
-        if (Files.exists(path)) {
+        boolean fileExists = Files.exists(path);
+        boolean parseFailed = false;
+        BeamConfig read = null;
+        if (fileExists) {
             try (Reader reader = Files.newBufferedReader(path)) {
-                BeamConfig read = GSON.fromJson(reader, BeamConfig.class);
-                if (read != null) instance = read;
+                read = GSON.fromJson(reader, BeamConfig.class);
             } catch (IOException | RuntimeException e) {
-                DdBeam.LOGGER.warn("Could not read {}, using the defaults: {}", path, e.toString());
+                parseFailed = true;
+                DdBeam.LOGGER.warn("Could not read {}, keeping file untouched and using defaults: {}", path, e.toString());
             }
         }
-        save();
+        if (read == null) read = new BeamConfig();
+        read.sanitize();
+        instance = read;
+        if (!parseFailed && !fileExists) save();
     }
 
-    public static void save() {
+    public static synchronized void save() {
         Path path = path();
         try {
-            Files.createDirectories(path.getParent());
-            try (Writer writer = Files.newBufferedWriter(path)) {
-                GSON.toJson(instance, writer);
+            Path dir = path.getParent();
+            Files.createDirectories(dir);
+            Path tmp = dir.resolve(path.getFileName() + ".tmp");
+            Files.writeString(tmp, GSON.toJson(instance));
+            try {
+                Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             DdBeam.LOGGER.warn("Could not write {}: {}", path, e.toString());
         }
+    }
+
+    private void sanitize() {
+        if (ffmpegPath == null) ffmpegPath = "";
+        maxWidth = Math.max(16, Math.min(3840, maxWidth));
+        maxHeight = Math.max(16, Math.min(2160, maxHeight));
+        fps = Math.max(1, Math.min(240, fps));
+        quality = Math.max(2, Math.min(31, quality));
+        if (fit == null) fit = "fit";
+        String f = fit.trim().toLowerCase(Locale.ROOT);
+        fit = ("fill".equals(f) || "stretch".equals(f)) ? f : "fit";
+        if (streamEncoder == null || streamEncoder.isBlank()) streamEncoder = "auto";
+        if (streamCodec == null || streamCodec.isBlank()) streamCodec = "auto";
+        streamBitrateKbps = Math.max(0, Math.min(100_000, streamBitrateKbps));
+        shareFps = Math.max(1, Math.min(60, shareFps));
+        if (windowsGrabber == null || windowsGrabber.isBlank()) windowsGrabber = "gdigrab";
+        if (cameraSize == null) cameraSize = "";
+        cameraModes = cleanMap(cameraModes);
+        if (systemAudioDevice == null) systemAudioDevice = "";
+        if (cameraAudio == null || cameraAudio.isBlank()) cameraAudio = "auto";
+        cameraMicrophones = cleanMap(cameraMicrophones);
+        volume = Float.isFinite(volume) ? Math.max(0f, Math.min(4f, volume)) : 1.0f;
+        audioRange = Float.isFinite(audioRange) ? Math.max(1f, Math.min(256f, audioRange)) : 32f;
+    }
+
+    private static Map<String, String> cleanMap(Map<String, String> in) {
+        Map<String, String> out = new ConcurrentHashMap<>();
+        if (in != null) {
+            for (Map.Entry<String, String> e : in.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) out.put(e.getKey(), e.getValue());
+            }
+        }
+        return out;
     }
 }

@@ -128,6 +128,7 @@ public final class BeamScreen extends Screen {
 
         /** Opens it with the chosen row in view. */
         void open() {
+            if (button == null) return;
             first = 0;
             scroll(get.getAsInt() - rows() / 2);
             openSelect = this;
@@ -176,7 +177,12 @@ public final class BeamScreen extends Screen {
         if (CaptureSource.testOffered()) monitors.add(CaptureSource.test());
         windows = Sources.windows();
         cameras = Sources.cameras();
-        Sources.refresh().thenAccept(found -> Minecraft.getInstance().execute(() -> cameras = found));
+        Sources.refresh().thenAccept(found -> Minecraft.getInstance().execute(() -> {
+            cameras = found;
+            List<CaptureSource> updated = new ArrayList<>(Sources.monitors());
+            if (CaptureSource.testOffered()) updated.add(CaptureSource.test());
+            monitors = updated;
+        }));
         String[] rates = new String[FRAME_RATES.length];
         for (int i = 0; i < rates.length; i++) rates[i] = Texts.tr("ddbeam.dialog.fps.value", FRAME_RATES[i]).getString();
         resolutionSelect = new Select(RESOLUTION_LABELS, () -> resolution, i -> resolution = i);
@@ -208,6 +214,7 @@ public final class BeamScreen extends Screen {
     public void showTab(int index) {
         tab = Tab.values()[Math.max(0, Math.min(Tab.values().length - 1, index))];
         scroll = 0;
+        openSelect = null;
     }
 
     /** Opens select menu i (0 resolution, 1 frame rate, 2 camera mode, 3 picture, 4 camera sound), or closes it with -1. */
@@ -243,6 +250,7 @@ public final class BeamScreen extends Screen {
 
     @Override
     public void onClose() {
+        Thumbnails.clear();
         Mc.show(parent);
     }
 
@@ -500,6 +508,7 @@ public final class BeamScreen extends Screen {
     }
 
     private void drawTiles(Gfx g, int mouseX, int mouseY) {
+        if (grid.w() < 24 || grid.h() < 24) return;
         List<CaptureSource> list = sources();
         if (list.isEmpty()) {
             Component empty = Texts.tr(tab == Tab.CAMERAS && cameras == null ? "ddbeam.dialog.searching"
@@ -508,7 +517,7 @@ public final class BeamScreen extends Screen {
             return;
         }
         int cols = Math.max(1, Math.min(4, grid.w() / 150));
-        int tileW = (grid.w() - GAP * (cols - 1)) / cols, thumbH = (tileW - 8) * 9 / 16, tileH = thumbH + 8 + 9 + 6;
+        int tileW = Math.max(16, (grid.w() - GAP * (cols - 1)) / cols), thumbH = Math.max(8, (tileW - 8) * 9 / 16), tileH = thumbH + 8 + 9 + 6;
         int rows = (list.size() + cols - 1) / cols;
         maxScroll = Math.max(0, rows * (tileH + GAP) - GAP - grid.h());
         scroll = Math.max(0, Math.min(maxScroll, scroll));
@@ -517,12 +526,12 @@ public final class BeamScreen extends Screen {
         for (int i = 0; i < list.size(); i++) {
             CaptureSource source = list.get(i);
             Rect r = new Rect(grid.x() + (i % cols) * (tileW + GAP), grid.y() + (i / cols) * (tileH + GAP) - (int) scroll, tileW, tileH);
-            if (r.y() + tileH < grid.y() || r.y() > grid.y() + grid.h()) continue;
+            if (r.y() + tileH <= grid.y() || r.y() >= grid.y() + grid.h()) continue;
             boolean isSelected = selected != null && selected.key().equals(source.key());
             boolean hover = overGrid && r.contains(mouseX, mouseY);
             if (isSelected) g.outline(r.x() - 1, r.y() - 1, r.w() + 2, r.h() + 2, CARD_BORDER);
             g.button(r.x(), r.y(), r.w(), r.h(), hover || isSelected, true);
-            int ix = r.x() + 4, iy = r.y() + 4, iw = tileW - 8;
+            int ix = r.x() + 4, iy = r.y() + 4, iw = Math.max(8, tileW - 8);
             var thumb = Thumbnails.get(source, source.kind() == CaptureSource.Kind.CAMERA ? 30_000 : 3_000);
             if (thumb != null) {
                 g.image(thumb, ix, iy, iw, thumbH);
@@ -539,7 +548,9 @@ public final class BeamScreen extends Screen {
                     ? Texts.tr("ddbeam.source.monitor.plain", source.index() + 1) : source.label();
             g.text(Texts.lit(g.font().plainSubstrByWidth(name.getString(), iw - 4 - detailW)), ix + 2, ly, isSelected ? TEXT : 0xFFE0E0E0, true);
             if (!detail.isEmpty()) g.text(Texts.lit(detail), ix + iw - 2 - g.width(detail), ly, SECONDARY, false);
-            if (overGrid) hits.add(new Hit(r, () -> onTile(source), true, null));
+            int hy0 = Math.max(r.y(), grid.y());
+            int hy1 = Math.min(r.y() + r.h(), grid.y() + grid.h());
+            if (hy1 > hy0) hits.add(new Hit(new Rect(r.x(), hy0, r.w(), hy1 - hy0), () -> onTile(source), true, null));
         }
         g.endScissor();
         if (maxScroll > 0) {
@@ -578,7 +589,7 @@ public final class BeamScreen extends Screen {
             // its border and scroll bar keep it open
             if (open.inList(x, y)) return true;
             openSelect = null;
-            if (open.button.contains(x, y)) return true;
+            return true;
         }
         for (Hit hit : List.copyOf(hits)) {
             if (hit.enabled() && hit.action() != null && hit.rect().contains(x, y)) {
@@ -603,9 +614,12 @@ public final class BeamScreen extends Screen {
     }
 
     private boolean key(int key) {
-        if (key == InputConstants.KEY_ESCAPE && openSelect != null) {
-            openSelect = null;
-            return true;
+        if (openSelect != null) {
+            if (key == InputConstants.KEY_ESCAPE) {
+                openSelect = null;
+                return true;
+            }
+            if (key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) return true;
         }
         if ((key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) && selected != null) {
             goLive();
@@ -641,6 +655,7 @@ public final class BeamScreen extends Screen {
         // remembered one only spares the picker when Beam itself starts the cast again (a change of codec)
         if (selected.portal()) WaylandPortal.forget(selected.kind());
         Casts.start(target, new LocalCast.Settings(selected, res[0], res[1], config.fps, share && serverRelays(), audio));
+        Thumbnails.clear();
         Mc.show(null);
     }
 
@@ -664,6 +679,16 @@ public final class BeamScreen extends Screen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
+        draw(new Gfx(g), mouseX, mouseY);
+    }
+    //#elif MC >= 1.21.11
+    @Override
+    public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+        renderTransparentBackground(g);
+    }
+
+    @Override
+    public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
         draw(new Gfx(g), mouseX, mouseY);
     }
     //#elif MC >= 1.20.2
