@@ -10,7 +10,10 @@ import net.minecraft.resources.Identifier;
 //#else
 import net.minecraft.resources.ResourceLocation;
 //#endif
-//#if MC >= 26.1
+//#if MC >= 26.4
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
+//#elif MC >= 26.1
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.renderer.RenderPipelines;
 //#elif MC >= 1.21.11
@@ -106,7 +109,9 @@ public final class Gfx {
     /** Vanilla's button background. */
     public void button(int x, int y, int w, int h, boolean hovered, boolean active) {
         String sprite = !active ? "widget/button_disabled" : hovered ? "widget/button_highlighted" : "widget/button";
-        //#if MC >= 1.21.11
+        //#if MC >= 26.4
+        g.blitSprite(GuiPipeline.TEXTURED, Ids.vanilla(sprite), x, y, w, h);
+        //#elif MC >= 1.21.11
         g.blitSprite(RenderPipelines.GUI_TEXTURED, Ids.vanilla(sprite), x, y, w, h);
         //#elif MC >= 1.20.2
         g.blitSprite(Ids.vanilla(sprite), x, y, w, h);
@@ -148,7 +153,9 @@ public final class Gfx {
         //#if MC >= 1.20.2
         String sprite = "widget/checkbox" + (checked ? "_selected" : "") + (hovered ? "_highlighted" : "");
         int s = checkboxSize();
-        //#if MC >= 1.21.11
+        //#if MC >= 26.4
+        g.blitSprite(GuiPipeline.TEXTURED, Ids.vanilla(sprite), x, y, s, s);
+        //#elif MC >= 1.21.11
         g.blitSprite(RenderPipelines.GUI_TEXTURED, Ids.vanilla(sprite), x, y, s, s);
         //#else
         g.blitSprite(Ids.vanilla(sprite), x, y, s, s);
@@ -160,7 +167,9 @@ public final class Gfx {
 
     /** Dream Displays' panel. */
     public void panel(int x, int y, int w, int h) {
-        //#if MC >= 1.21.11
+        //#if MC >= 26.4
+        g.blitSprite(GuiPipeline.TEXTURED, Ids.of("dreamdisplays", "widgets/panel"), x, y, w, h);
+        //#elif MC >= 1.21.11
         g.blitSprite(RenderPipelines.GUI_TEXTURED, Ids.of("dreamdisplays", "widgets/panel"), x, y, w, h);
         //#elif MC >= 1.20.2
         g.blitSprite(Ids.of("dreamdisplays", "widgets/panel"), x, y, w, h);
@@ -186,7 +195,9 @@ public final class Gfx {
     //#else
     private void image(ResourceLocation id, int x, int y, int u, int v, int w, int h, int texW, int texH) {
     //#endif
-        //#if MC >= 1.21.11
+        //#if MC >= 26.4
+        g.blit(GuiPipeline.TEXTURED, id, x, y, u, v, w, h, texW, texH);
+        //#elif MC >= 1.21.11
         g.blit(RenderPipelines.GUI_TEXTURED, id, x, y, u, v, w, h, texW, texH);
         //#elif MC >= 1.20
         g.blit(id, x, y, (float) u, (float) v, w, h, texW, texH);
@@ -205,7 +216,11 @@ public final class Gfx {
         List<Component> lines = new java.util.ArrayList<>();
         for (Component line : text) {
             for (var part : font.getSplitter().splitLines(line, TOOLTIP_WIDTH, line.getStyle())) {
+                //#if MC >= 26.4
+                lines.add(Texts.lit(part.getString(Integer.MAX_VALUE)).setStyle(line.getStyle()));
+                //#else
                 lines.add(Texts.lit(part.getString()).setStyle(line.getStyle()));
+                //#endif
             }
         }
         int w = 0;

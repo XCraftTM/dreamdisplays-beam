@@ -5,7 +5,6 @@ import dev.xcrafttm.ddbeam.client.capture.CaptureSource;
 import dev.xcrafttm.ddbeam.client.capture.Ffmpeg;
 import net.minecraft.client.Minecraft;
 import dev.xcrafttm.ddbeam.client.cast.Textures;
-import net.minecraft.client.renderer.texture.DynamicTexture;
 import org.lwjgl.stb.STBImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -34,8 +33,11 @@ final class Thumbnails {
         thread.setDaemon(true);
         return thread;
     });
-    /** Resource ids of the textures (Identifier or ResourceLocation, by Minecraft version). */
-    private static final Map<String, Object> TEXTURES = new HashMap<>();
+    private record Entry(Object id, Textures.Tex texture) {
+    }
+
+    /** Uploaded thumbnail textures by source key (render thread). */
+    private static final Map<String, Entry> TEXTURES = new HashMap<>();
     private static final Map<String, Long> REQUESTED = new HashMap<>();
     private static int generation;
 
@@ -51,7 +53,8 @@ final class Thumbnails {
             REQUESTED.put(key, now);
             GRABBER.execute(() -> grab(source, key));
         }
-        return TEXTURES.get(key);
+        Entry entry = TEXTURES.get(key);
+        return entry == null ? null : entry.id();
     }
 
     private static void grab(CaptureSource source, String key) {
@@ -94,11 +97,11 @@ final class Thumbnails {
 
     private static void upload(String key, ByteBuffer pixels, int w, int h) {
         try {
-            DynamicTexture texture = Textures.create(w, h);
+            Textures.Tex texture = Textures.create(w, h);
             Textures.write(texture, pixels, w, h);
             Object id = Textures.register("thumbnail/" + (++generation), texture);
-            Object old = TEXTURES.put(key, id);
-            if (old != null) Textures.release(old);
+            Entry old = TEXTURES.put(key, new Entry(id, texture));
+            if (old != null) Textures.release(old.id(), old.texture());
         } finally {
             STBImage.stbi_image_free(pixels);
         }

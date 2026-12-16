@@ -1,6 +1,7 @@
 package dev.xcrafttm.ddbeam.test;
 
-import com.dreamdisplays.platform.client.displays.DisplayScreen;
+import com.dreamdisplays.platform.client.display.registry.LiveDisplays;
+import com.dreamdisplays.platform.client.display.screen.DisplayScreen;
 import com.dreamdisplays.platform.client.ui.DisplayMenu;
 import dev.xcrafttm.ddbeam.client.Mc;
 import dev.xcrafttm.ddbeam.client.capture.CaptureSource;
@@ -447,16 +448,17 @@ public final class TestDriver implements ClientModInitializer {
     }
 
     private static DisplayScreen screenOf(UUID id) {
+        LiveDisplays live = LiveDisplays.Companion.getCurrent();
+        if (live == null) return null;
         try {
-            Class<?> registry = Class.forName("com.dreamdisplays.platform.client.displays.DisplayRegistry");
-            Object instance = registry.getField("INSTANCE").get(null);
-            for (var m : registry.getMethods()) {
+            // Kotlin compiles two getScreens() overloads (ConcurrentMap and Collection); pick the Map one by return type.
+            for (var m : LiveDisplays.class.getMethods()) {
                 if (m.getName().equals("getScreens") && Map.class.isAssignableFrom(m.getReturnType())) {
-                    return (DisplayScreen) ((Map<?, ?>) m.invoke(instance)).get(id);
+                    return (DisplayScreen) ((Map<?, ?>) m.invoke(live)).get(id);
                 }
             }
         } catch (ReflectiveOperationException e) {
-            TestScene.LOG.error("DisplayRegistry", e);
+            TestScene.LOG.error("LiveDisplays", e);
         }
         return null;
     }

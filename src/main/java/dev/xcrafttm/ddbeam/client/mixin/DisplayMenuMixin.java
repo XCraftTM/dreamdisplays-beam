@@ -4,7 +4,7 @@ import dev.xcrafttm.ddbeam.Texts;
 import com.dreamdisplays.libs.kotlin.Pair;
 import com.dreamdisplays.libs.kotlin.Unit;
 import com.dreamdisplays.libs.kotlin.jvm.functions.Function0;
-import com.dreamdisplays.platform.client.displays.DisplayScreen;
+import com.dreamdisplays.platform.client.display.screen.DisplayScreen;
 import com.dreamdisplays.platform.client.ui.DisplayMenu;
 import com.dreamdisplays.platform.client.ui.kit.UiScreenBase;
 import com.dreamdisplays.platform.client.ui.menu.SettingsSection;

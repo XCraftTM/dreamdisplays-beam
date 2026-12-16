@@ -1,15 +1,13 @@
 package dev.xcrafttm.ddbeam.client.cast;
 
-import com.dreamdisplays.platform.client.render.DisplayUnlitRenderTypes;
+import com.dreamdisplays.platform.client.render.types.DisplayRenderTypes;
 import dev.xcrafttm.ddbeam.client.compat.Lumen;
 import dev.xcrafttm.ddbeam.DdBeam;
-import net.minecraft.client.Minecraft;
 //#if MC >= 1.21.11
 import net.minecraft.client.renderer.rendertype.RenderType;
 //#else
 import net.minecraft.client.renderer.RenderType;
 //#endif
-import net.minecraft.client.renderer.texture.DynamicTexture;
 
 import org.lwjgl.system.MemoryUtil;
 
@@ -50,7 +48,7 @@ public final class CastFeed {
     StreamDecoder decoder;
 
     // render thread only
-    private DynamicTexture texture;
+    private Textures.Tex texture;
     private Object textureId;
     private RenderType renderType;
     private int width, height;
@@ -144,9 +142,9 @@ public final class CastFeed {
             height = frame.height();
             texture = Textures.create(width, height);
             var id = dev.xcrafttm.ddbeam.Ids.beam("cast/" + display + "/" + (++generation));
-            Minecraft.getInstance().getTextureManager().register(id, texture);
+            Textures.register(id, texture);
             textureId = id;
-            renderType = DisplayUnlitRenderTypes.INSTANCE.create("ddbeam_cast", id);
+            renderType = DisplayRenderTypes.INSTANCE.unlit("ddbeam_cast", id);
         }
         Textures.write(texture, frame.pixels(), width, height);
         // Dream Displays Lumen lights the room in the cast's colors
@@ -155,7 +153,7 @@ public final class CastFeed {
     }
 
     private void releaseTexture() {
-        if (textureId != null) Textures.release(textureId);
+        if (textureId != null || texture != null) Textures.release(textureId, texture);
         texture = null;
         textureId = null;
         renderType = null;

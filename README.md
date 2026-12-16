@@ -46,11 +46,11 @@ sound.
 
 ## Requirements
 
-- Fabric Loader 0.19.5+, Fabric API, Dream Displays 1.10.6+, on every Minecraft version Dream Displays supports:
+- Fabric Loader 0.20.1+, Fabric API, Dream Displays 1.10.12+, on every Minecraft version Dream Displays supports:
 
-  | Minecraft | 1.18.2 | 1.19.4 | 1.20.1 | 1.21.1 | 1.21.11 | 26.1.2 | 26.2 | 26.3 |
-  |---|---|---|---|---|---|---|---|---|
-  | Java | 17 | 17 | 17 | 21 | 21 | 25 | 25 | 25 |
+  | Minecraft | 1.18.2 | 1.19.4 | 1.20.1 | 1.21.1 | 1.21.11 | 26.1.2 | 26.2 | 26.3 | 26.4 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | Java | 17 | 17 | 17 | 21 | 21 | 25 | 25 | 25 | 25 |
 
   One jar per version: `dreamdisplays-beam-<version>+<minecraft>.jar`. Players on different Minecraft versions
   can't join the same server anyway, and the cast data is the same on every version.
@@ -62,7 +62,7 @@ sound.
 
 ## Paper plugin
 
-Put `dreamdisplays-beam-paper-0.3.1.jar` into `plugins/` next to Dream Displays. It relays casts like the Fabric
+Put `dreamdisplays-beam-paper-0.3.2.jar` into `plugins/` next to Dream Displays. It relays casts like the Fabric
 server part: who may cast, the 96 block range, the bandwidth limit; it never decodes anything. Settings in
 `plugins/DreamDisplaysBeam/config.yml` (same as `ddbeam-server.json` below); the permission `ddbeam.cast.any`
 (default: operators) lets a player cast onto displays they do not own. `streamPort` / `streamHost` work as on
@@ -112,7 +112,7 @@ and "Jukebox/Note Blocks" volumes. Server: `config/ddbeam-server.json`:
 ## Building and testing
 
 ```bash
-./gradlew build                      # build/libs/dreamdisplays-beam-0.3.1+26.3.jar
+./gradlew build                      # build/libs/dreamdisplays-beam-0.3.2+26.4.jar
 ./gradlew build -Pminecraft_version=1.20.1   # any version from versions/*.properties
 ./gradlew runAutotest                # test scene: casts the test pattern, screenshots in run/autotest/<mc>/screenshots
 ./gradlew runAutotest -PtestSource=monitor1

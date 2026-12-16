@@ -615,7 +615,11 @@ public final class BeamScreen extends Screen {
     }
 
     private void clickSound() {
+        //#if MC >= 26.4
+        minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1f, 0.25f));
+        //#else
         minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1f));
+        //#endif
     }
 
     private void goLive() {
@@ -642,7 +646,17 @@ public final class BeamScreen extends Screen {
 
     // ---- the Screen methods of each Minecraft version ----
 
-    //#if MC >= 26.1
+    //#if MC >= 26.4
+    @Override
+    public void extractBackground(GuiGraphicsExtractor g) {
+        extractTransparentBackground(g);
+    }
+
+    @Override
+    public void extractRenderState(GuiGraphicsExtractor g) {
+        draw(new Gfx(g), g.mouseX(), g.mouseY());
+    }
+    //#elif MC >= 26.1
     @Override
     public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         extractTransparentBackground(g);
