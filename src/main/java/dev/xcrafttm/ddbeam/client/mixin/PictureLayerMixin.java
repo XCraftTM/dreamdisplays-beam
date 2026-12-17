@@ -21,7 +21,7 @@ public abstract class PictureLayerMixin {
         var type = Casts.renderTypeFor(screen.getUuid());
         if (type == null) return;
         int c = (int) (Math.max(0f, Math.min(1f, screen.getBrightness())) * 255f);
-        canvas.emit(type, canvas.getSurface().getQuads(), 0f, ScreenLayerKt.gray(c), false, 0f, 0f, 0f, 0f);
+        canvas.emit(type, canvas.getSurface().getQuads(), 0f, ScreenLayerKt.gray(c), false, 0f, 0f, 1f, 1f);
         ci.cancel();
     }
 }

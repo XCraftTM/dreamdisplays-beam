@@ -213,7 +213,7 @@ public final class RelayEngine<P> {
         told.remove(playerId);
         lastStartNs.remove(playerId);
         streamPort.forget(playerId);
-        if (hadDecoder) shareCodecs();
+        if (hadDecoder) shareCodecs(playerId);
     }
 
     /** Called once per second on the server thread. */
@@ -493,12 +493,17 @@ public final class RelayEngine<P> {
     }
 
     public void shareCodecs() {
+        shareCodecs(null);
+    }
+
+    private void shareCodecs(UUID excluding) {
         int everyone = BeamPayloads.H264 | BeamPayloads.HEVC;
         List<P> beam = new ArrayList<>();
         for (P player : platform.onlinePlayers()) {
+            UUID pid = platform.playerId(player);
+            if (pid.equals(excluding)) continue;
             if (!platform.canSend(player, BeamPayloads.STREAM)) continue;
             beam.add(player);
-            UUID pid = platform.playerId(player);
             if (platform.canSend(player, BeamPayloads.PORT)) streamPort.offer(pid);
             everyone &= decoders.getOrDefault(pid, BeamPayloads.H264);
         }
